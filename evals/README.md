@@ -54,7 +54,7 @@ python -m pytest tests/ai/test_harness_fixture_themes.py -q
 Live jailbreak / red-team, `run_eval.py --mode live`, LLM-as-judge
 (`run_quality.py`, Langfuse faithfulness, RAGAS) stay **operator or nightly
 only** and are **not** merge gates. Do not add provider keys to PR CI for them.
-Grade B+/A- claims remain a later 9H.6.3 doc rule — themes alone do not claim them.
+Grade B+/A- claims (when asserted) live on `docs/documentation/blueprint9.md` **Grade status** and must cite this catalog; themes alone do not invent grades. Hire path stays Blueprint 8.
 
 **L0 is keyless.** `python evals/run_eval.py --mode fixture` MUST complete with no
 `GEMINI_API_KEY`, `GEMINI_API_KEY_2`, or `NVIDIA_NIM_API_KEY`. It never calls a

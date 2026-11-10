@@ -9,7 +9,7 @@
 
 Order reminder: 9H.1 → 9H.2 → 9H.3 → 9H.4 → 9H.5 → 9H.6. This phase collects proof. It does not replace earlier phases.
 
-**Claim rule:** Do not claim security B+, cost B+, or orchestration A- until the themes in 9H.6.1 pass in fixture CI.
+**Claim rule:** Do not claim security B+, cost B+, or orchestration A- without the 9H.6.1 themes passing in fixture CI — see `blueprint9.md` Grade status for the current claim-with-proof.
 
 ---
 
@@ -68,7 +68,7 @@ ERROR BOUNDARY:
 
 **Goal:** The four themes are on the pull-request path. Live red-team and judges stay operator/nightly.
 
-**Status (9H.6.2):** Themes ride thin CI’s merge-blocking `python -m pytest -q` job (catalog: `tests/ai/test_harness_fixture_themes.py`). Operator lane note: [`evals/README.md`](../../../evals/README.md) (Blueprint 9 harness themes). Live jailbreak / LLM-as-judge stay non-blocking. Do not claim B+/A- grades here (9H.6.3).
+**Status (9H.6.2):** Themes ride thin CI’s merge-blocking `python -m pytest -q` job (catalog: `tests/ai/test_harness_fixture_themes.py`). Operator lane note: [`evals/README.md`](../../../evals/README.md) (Blueprint 9 harness themes). Live jailbreak / LLM-as-judge stay non-blocking. Grade claim wording: [`blueprint9.md`](../blueprint9.md) **Grade status (9H.6.3)**.
 
 **Fallback:** If CI time is tight, the four tests stay in the existing pytest CI job rather than a new workflow. Do not add a live-provider job to PR.
 
@@ -111,6 +111,8 @@ ERROR BOUNDARY:
 ## Sub-step 9H.6.3 — Grade-claim gate
 
 **Goal:** README, blueprint, or talk-track text that says B+ or A- is only allowed with the fixture result beside it.
+
+**Status (9H.6.3):** Operator claim lives on [`blueprint9.md`](../blueprint9.md) **Grade status** — security B+, cost B+, orchestration A- claimed because the four themes in `tests/ai/test_harness_fixture_themes.py` pass. Product README left alone (no prior grade sentences). Hire path remains Blueprint 8.
 
 **Fallback:** If no public README claim exists yet, add the rule to `blueprint9.md` status section only (one paragraph). Do not invent metrics.
 

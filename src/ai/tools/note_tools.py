@@ -10,12 +10,21 @@ Tool → Service → Repository chain (never shortcut):
   update_note_tool        → NoteService.update_note()
   summarize_workspace_tool → RagService.answer() (broad query)
 
+Tenant bind (9H.1):
+  workspace_id / user_id / role come from HarnessContext only.
+  Model tool schemas omit those fields.
+
+Tool ACL (9H.2):
+  Role must be owner, admin, or member (NoteService.ALLOWED_NOTE_ROLES).
+  Update manage checks go through NoteService before HITL.
+  Failures are JSON envelopes from ai.harness.errors. Success stays prose.
+
 DB session for mutation tools:
   NoteService requires AsyncSession. Tools cannot accept it as a
   LLM-generated argument. Solution: contextvars.ContextVar injected
   by the graph node before calling the tool. Tool retrieves it from context.
 
-IMPORT LAW: langchain_core.tools, ai.services.*, notes.service,
+IMPORT LAW: langchain_core.tools, ai.services.*, ai.harness, notes.service,
             ai.tools.schemas, config, observability.tracing, stdlib, contextvars.
 No FastAPI. No RequestContext. No SQLAlchemy raw imports.
 """
@@ -26,6 +35,17 @@ import logging
 
 from langchain_core.tools import StructuredTool
 
+from ai.harness.context import (
+    MISSING_HARNESS_MESSAGE,
+    HarnessContext,
+    require_harness_context,
+)
+from ai.harness.errors import (
+    CODE_FORBIDDEN,
+    CODE_NOT_FOUND,
+    CODE_UPSTREAM,
+    tool_error,
+)
 from ai.tools.schemas import (
     CreateNoteArgs,
     SearchNotesArgs,
@@ -44,6 +64,40 @@ db_session_var: contextvars.ContextVar = contextvars.ContextVar(
 )
 
 
+def _bound_tenant() -> HarnessContext | str:
+    """Return HarnessContext or a forbidden envelope when missing."""
+    ctx = require_harness_context()
+    if ctx is None:
+        return tool_error(CODE_FORBIDDEN, MISSING_HARNESS_MESSAGE)
+    return ctx
+
+
+def _reject_unknown_role(tenant: HarnessContext) -> str | None:
+    """Fail closed before any service call when role is not owner/admin/member."""
+    from notes.service import ALLOWED_NOTE_ROLES
+
+    if tenant.role not in ALLOWED_NOTE_ROLES:
+        return tool_error(CODE_FORBIDDEN, "Role is not allowed to use this tool.")
+    return None
+
+
+def _map_note_error(exc: Exception) -> str | None:
+    """Map typed note outcomes. None means the caller should use upstream."""
+    from notes.service import NoteAccessDeniedError, NoteNotFoundError
+
+    if isinstance(exc, NoteNotFoundError):
+        return tool_error(CODE_NOT_FOUND, "Note not found.")
+    if isinstance(exc, NoteAccessDeniedError):
+        return tool_error(CODE_FORBIDDEN, "You cannot update this note.")
+    return None
+
+
+def _upstream(log_message: str, *, message: str) -> str:
+    """Log the exception server-side and return a fixed upstream envelope."""
+    logger.exception(log_message)
+    return tool_error(CODE_UPSTREAM, message)
+
+
 # ── Tool implementations ─────────────────────────────────────────────────────
 
 async def _record_hitl_interrupt(tool: str, args: dict) -> None:
@@ -53,34 +107,34 @@ async def _record_hitl_interrupt(tool: str, args: dict) -> None:
         score_trace(parent, name="hitl_interrupt", value=1, comment=tool)
 
 
-async def _search_notes(
-    question: str,
-    workspace_id: str,
-    user_id: str,
-    role: str,
-) -> str:
+async def _search_notes(question: str) -> str:
     """
     Search the user's workspace notes and uploaded files using semantic retrieval.
 
     Use this tool when the user asks about content in their notes or files,
     wants to find specific information, or needs context from past writing
-    or indexed documents. Always pass workspace_id, user_id, and role from
-    the current agent state.
+    or indexed documents. Tenant identity is bound server-side.
     """
+    tenant = _bound_tenant()
+    if isinstance(tenant, str):
+        return tenant
+    denied = _reject_unknown_role(tenant)
+    if denied:
+        return denied
+
     try:
         from ai.services.rag_service import get_rag_service
 
         rag = get_rag_service()
         result = await rag.answer(
             question=question,
-            workspace_id=workspace_id,
-            user_id=user_id,
-            role=role,
+            workspace_id=tenant.workspace_id,
+            user_id=tenant.user_id,
+            role=tenant.role,
         )
         return result.answer
-    except Exception as e:
-        logger.error("search_notes_tool failed", extra={"error": str(e)})
-        return f"Search failed: {str(e)}"
+    except Exception:
+        return _upstream("search_notes_tool failed", message="Search failed.")
 
 
 CHECKPOINTER_BLOCKED_MESSAGE = (
@@ -124,21 +178,21 @@ def _ensure_checkpointer_for_mutation() -> str | None:
     return None
 
 
-async def _create_note(
-    title: str,
-    content: str,
-    workspace_id: str,
-    user_id: str,
-    role: str,
-) -> str:
+async def _create_note(title: str, content: str) -> str:
     """
     Create a new note in the user's workspace.
 
     Use this tool when the user explicitly asks to create, write, or save
-    a new note document. Always use workspace_id, user_id, and role from
-    agent state — never guess or fabricate these values.
+    a new note document. Tenant identity is bound server-side (HarnessContext).
     Returns the new note's ID as confirmation.
     """
+    tenant = _bound_tenant()
+    if isinstance(tenant, str):
+        return tenant
+    denied = _reject_unknown_role(tenant)
+    if denied:
+        return denied
+
     blocked = _ensure_checkpointer_for_mutation()
     if blocked:
         return blocked
@@ -147,12 +201,13 @@ async def _create_note(
 
     from ai.hitl import build_approval_payload, is_approved
 
+    # Tenant fields are server-authored from HarnessContext (9H.1.3).
     approval_args = {
         "title": title,
         "content": content,
-        "workspace_id": workspace_id,
-        "user_id": user_id,
-        "role": role,
+        "workspace_id": tenant.workspace_id,
+        "user_id": tenant.user_id,
+        "role": tenant.role,
     }
     await _record_hitl_interrupt("create_note", approval_args)
     decision = interrupt(
@@ -166,7 +221,7 @@ async def _create_note(
 
     db = db_session_var.get()
     if db is None:
-        return "Error: database session not available for note creation."
+        return tool_error(CODE_UPSTREAM, "Database session is not available.")
 
     try:
         from notes.service import NoteService
@@ -175,53 +230,79 @@ async def _create_note(
         async with span(
             current_parent(),
             "create_note",
-            {"title": title, "workspace_id": workspace_id},
+            {"title": title, "workspace_id": tenant.workspace_id},
         ):
             result = await svc.create_note(
                 db,
                 title=title,
                 content=content,
-                workspace_id=workspace_id,
-                created_by=user_id,
+                workspace_id=tenant.workspace_id,
+                created_by=tenant.user_id,
                 is_private=False,
             )
         return (
             f"Note created successfully. ID: {result['note_id']}, "
             f"Title: {result['title']}"
         )
-    except Exception as e:
-        logger.error("create_note_tool failed", extra={"error": str(e)})
-        return f"Note creation failed: {str(e)}"
+    except Exception as exc:
+        mapped = _map_note_error(exc)
+        if mapped:
+            return mapped
+        return _upstream("create_note_tool failed", message="Note creation failed.")
 
 
-async def _update_note(
-    note_id: str,
-    content: str,
-    workspace_id: str,
-    user_id: str,
-    role: str,
-) -> str:
+async def _update_note(note_id: str, content: str) -> str:
     """
     Update the content of an existing note in the user's workspace.
 
     Use this tool when the user asks to edit, modify, or update a specific note.
     Requires a note_id — ask the user for it or find it via search_notes first.
-    workspace_id is enforced — cannot modify notes from other workspaces.
+    Tenant identity is bound server-side; cannot modify notes from other workspaces.
     """
+    tenant = _bound_tenant()
+    if isinstance(tenant, str):
+        return tenant
+    denied = _reject_unknown_role(tenant)
+    if denied:
+        return denied
+
     blocked = _ensure_checkpointer_for_mutation()
     if blocked:
         return blocked
+
+    db = db_session_var.get()
+    if db is None:
+        return tool_error(CODE_UPSTREAM, "Database session is not available.")
+
+    try:
+        from notes.service import NoteService
+
+        decision = await NoteService().decide_update(
+            db,
+            note_id=note_id,
+            workspace_id=tenant.workspace_id,
+            user_id=tenant.user_id,
+            role=tenant.role,
+        )
+    except Exception:
+        return _upstream("update_note decision failed", message="Note update failed.")
+
+    if decision.outcome == "not_found":
+        return tool_error(CODE_NOT_FOUND, "Note not found.")
+    if decision.outcome != "allowed":
+        return tool_error(CODE_FORBIDDEN, "You cannot update this note.")
 
     from langgraph.types import interrupt
 
     from ai.hitl import build_approval_payload, is_approved
 
+    # Tenant fields are server-authored from HarnessContext (9H.1.3).
     approval_args = {
         "note_id": note_id,
         "content": content,
-        "workspace_id": workspace_id,
-        "user_id": user_id,
-        "role": role,
+        "workspace_id": tenant.workspace_id,
+        "user_id": tenant.user_id,
+        "role": tenant.role,
     }
     await _record_hitl_interrupt("update_note", approval_args)
     decision = interrupt(
@@ -235,7 +316,7 @@ async def _update_note(
 
     db = db_session_var.get()
     if db is None:
-        return "Error: database session not available for note update."
+        return tool_error(CODE_UPSTREAM, "Database session is not available.")
 
     try:
         from notes.service import NoteService
@@ -244,32 +325,39 @@ async def _update_note(
         async with span(
             current_parent(),
             "update_note",
-            {"note_id": note_id, "workspace_id": workspace_id},
+            {"note_id": note_id, "workspace_id": tenant.workspace_id},
         ):
             result = await svc.update_note(
                 db,
                 note_id=note_id,
                 content=content,
-                workspace_id=workspace_id,
-                updated_by=user_id,
+                workspace_id=tenant.workspace_id,
+                updated_by=tenant.user_id,
+                role=tenant.role,
             )
         return f"Note updated successfully. ID: {result['note_id']}"
-    except Exception as e:
-        logger.error("update_note_tool failed", extra={"error": str(e)})
-        return f"Note update failed: {str(e)}"
+    except Exception as exc:
+        mapped = _map_note_error(exc)
+        if mapped:
+            return mapped
+        return _upstream("update_note_tool failed", message="Note update failed.")
 
 
-async def _summarize_workspace(
-    workspace_id: str,
-    user_id: str,
-    role: str,
-) -> str:
+async def _summarize_workspace() -> str:
     """
     Generate a high-level summary of the user's workspace notes.
 
     Use this tool when the user asks for an overview, digest, or summary
     of everything in their workspace. Returns a markdown summary.
+    Tenant identity is bound server-side.
     """
+    tenant = _bound_tenant()
+    if isinstance(tenant, str):
+        return tenant
+    denied = _reject_unknown_role(tenant)
+    if denied:
+        return denied
+
     try:
         from ai.services.rag_service import get_rag_service
 
@@ -279,15 +367,17 @@ async def _summarize_workspace(
                 "Provide a comprehensive overview and summary of all the main "
                 "topics, projects, and information covered in the workspace notes."
             ),
-            workspace_id=workspace_id,
-            user_id=user_id,
-            role=role,
+            workspace_id=tenant.workspace_id,
+            user_id=tenant.user_id,
+            role=tenant.role,
             retrieval_limit=12,
         )
         return result.answer
-    except Exception as e:
-        logger.error("summarize_workspace_tool failed", extra={"error": str(e)})
-        return f"Workspace summary failed: {str(e)}"
+    except Exception:
+        return _upstream(
+            "summarize_workspace_tool failed",
+            message="Workspace summary failed.",
+        )
 
 
 # ── StructuredTool instances ─────────────────────────────────────────────────
@@ -299,7 +389,7 @@ search_notes_tool = StructuredTool.from_function(
         "Search the user's workspace notes and indexed uploaded files for "
         "relevant information. Use when the user asks about content in their "
         "notes or documents, or wants to find specific information. "
-        "Pass workspace_id, user_id, role from state."
+        "Tenant scope is bound by the server — do not pass workspace or user ids."
     ),
     args_schema=SearchNotesArgs,
 )
@@ -310,7 +400,7 @@ create_note_tool = StructuredTool.from_function(
     description=(
         "Create a new note document in the user's workspace. "
         "Use only when user explicitly asks to create or save a note. "
-        "Pass workspace_id, user_id, role from state exactly as received."
+        "Tenant scope is bound by the server — do not pass workspace or user ids."
     ),
     args_schema=CreateNoteArgs,
 )
@@ -321,7 +411,7 @@ update_note_tool = StructuredTool.from_function(
     description=(
         "Update an existing note's content. "
         "Requires note_id — search for it first if unknown. "
-        "Pass workspace_id, user_id, role from state exactly as received."
+        "Tenant scope is bound by the server — do not pass workspace or user ids."
     ),
     args_schema=UpdateNoteArgs,
 )
@@ -332,7 +422,7 @@ summarize_workspace_tool = StructuredTool.from_function(
     description=(
         "Generate a comprehensive summary of all workspace notes. "
         "Use when user asks for overview, digest, or workspace summary. "
-        "Pass workspace_id, user_id, role from state exactly as received."
+        "Tenant scope is bound by the server — do not pass workspace or user ids."
     ),
     args_schema=SummarizeWorkspaceArgs,
 )

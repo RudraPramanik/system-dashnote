@@ -140,6 +140,9 @@ class Settings(BaseSettings):
     # on HTTP 410 / model gone, HTTP 429 / rate-limit, and AGENT_TOOL_TIMEOUT.
     LLM_MODEL: str = "nvidia_nim/nvidia/nemotron-3.5-lightning-30b-a3b"
     LLM_MODEL_FALLBACKS: str = "gemini/gemini-2.5-flash"
+    # Default for transient 429/5xx cooldown (9H.5.2). Not a frozen production
+    # quota. Process-local in-memory map — not Redis; workers do not share it.
+    LLM_PROVIDER_COOLDOWN_SECONDS: int = 60
     LLM_TEMPERATURE: float = 0.0
     LLM_MAX_TOKENS: int = 2048
     LLM_MAX_RETRIES: int = 4
@@ -168,6 +171,12 @@ class Settings(BaseSettings):
     # ── AI Slice 6: LangGraph Agent ────────────────────────────────
     AGENT_MAX_ITERATIONS: int = 10    # prevents infinite tool loops
     AGENT_TOOL_TIMEOUT: int = 30      # seconds per tool call
+
+    # AI budget defaults (9H.4.1). Not a production quota, and not enforced here.
+    # AI_TOKEN_BUDGET_PER_DAY 0 means the token ceiling is not configured.
+    AI_USER_REQUESTS_PER_MINUTE: int = 20
+    AI_WORKSPACE_REQUESTS_PER_DAY: int = 200
+    AI_TOKEN_BUDGET_PER_DAY: int = 0
 
     # ── Inbound channels (email / WhatsApp) ─────────────────────────
     INBOUND_API_KEY: str = ""

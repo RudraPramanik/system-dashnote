@@ -38,6 +38,13 @@ from langchain_core.messages import AIMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
+from ai.harness.budget_check import (
+    OUTCOME_DENIED,
+    BudgetDenied,
+    budget_redis_var,
+    consume_ai_request_budget,
+)
+from ai.prompts.rag import UNTRUSTED_DATA_RULE, untrusted_marker_id, wrap_untrusted
 from ai.tools.note_tools import get_note_tools
 from ai.workflows.state import AgentState
 from config import get_settings
@@ -55,15 +62,37 @@ and create or update notes inside the user's workspace. Use them when the
 user explicitly asks you to.
 
 Critical rules:
-1. ALWAYS pass workspace_id, user_id, and role exactly as they appear in your
-   system context. Never modify, omit, or fabricate these values.
+1. Do NOT pass workspace_id, user_id, or role to tools — the server binds
+   tenant identity. Only pass business arguments (query, title, content, note id).
 2. Use search_notes before answering questions about workspace notes or files.
 3. Use create_note only when explicitly asked to create or save a note.
 4. Use update_note only when explicitly asked to modify an existing note.
 5. Use summarize_workspace when asked for an overview of all notes.
 6. If you cannot complete a task with available tools, say so clearly.
 7. Never invent note IDs — search first to find real ones.
-"""
+8. """ + UNTRUSTED_DATA_RULE + "\n"
+
+
+_OMITTED_TOOL_OUTPUT = "untrusted tool output omitted"
+
+
+def _wrap_tool_content(content: object, tool_call_id: str) -> str:
+    """Wrap a tool string for the model. Never raises and never returns the raw string on failure."""
+    try:
+        if not isinstance(content, str):
+            raise TypeError("tool content must be a string")
+        return wrap_untrusted(content, tool_call_id or None)
+    except Exception:
+        logger.exception(
+            "tool output wrap failed",
+            extra={"tool_call_id": tool_call_id or None},
+        )
+        marker_id = untrusted_marker_id(tool_call_id or None)
+        return (
+            f'<<<UNTRUSTED_DATA id="{marker_id}">>>\n'
+            f"{_OMITTED_TOOL_OUTPUT}\n"
+            f'<<<END_UNTRUSTED_DATA id="{marker_id}">>>'
+        )
 
 
 def _to_litellm_messages(messages: list[Any]) -> list[dict[str, Any]]:
@@ -92,11 +121,12 @@ def _to_litellm_messages(messages: list[Any]) -> list[dict[str, Any]]:
 
         message_type = getattr(message, "type", None)
         if message_type == "tool":
+            tool_call_id = getattr(message, "tool_call_id", "") or ""
             converted.append(
                 {
                     "role": "tool",
-                    "content": message.content or "",
-                    "tool_call_id": getattr(message, "tool_call_id", ""),
+                    "content": _wrap_tool_content(message.content or "", tool_call_id),
+                    "tool_call_id": tool_call_id,
                 }
             )
             continue
@@ -110,6 +140,15 @@ def _to_litellm_messages(messages: list[Any]) -> list[dict[str, Any]]:
             continue
 
         if isinstance(message, dict):
+            if message.get("role") == "tool":
+                tool_call_id = str(message.get("tool_call_id") or "")
+                wrapped = dict(message)
+                wrapped["content"] = _wrap_tool_content(
+                    message.get("content") or "",
+                    tool_call_id,
+                )
+                converted.append(wrapped)
+                continue
             converted.append(message)
             continue
 
@@ -126,6 +165,14 @@ async def call_model(state: AgentState) -> dict[str, Any]:
     Increments steps_taken as iteration safety counter.
     Returns partial state dict with updated messages and steps_taken.
     """
+    decision = await consume_ai_request_budget(
+        budget_redis_var.get(),
+        str(state.get("user_id") or ""),
+        str(state.get("workspace_id") or ""),
+    )
+    if decision.outcome == OUTCOME_DENIED:
+        raise BudgetDenied(decision)
+
     settings = get_settings()
     tools = get_note_tools()
 
@@ -142,14 +189,13 @@ async def call_model(state: AgentState) -> dict[str, Any]:
         for tool in tools
     ]
 
-    # Build system message with tenant context injected
+    # Session fields are server-bound. Do not put retrieved chunks or tool text here.
     system_content = (
         f"{WORKSPACE_ASSISTANT_PROMPT}\n\n"
-        f"Current session context:\n"
+        f"Current session (server-bound; do not pass these as tool arguments):\n"
         f"  workspace_id: {state['workspace_id']}\n"
         f"  user_id: {state['user_id']}\n"
         f"  role: {state['role']}\n"
-        "Always use these exact values in every tool call."
     )
 
     # Build messages array: system + conversation history
@@ -227,10 +273,23 @@ async def execute_tools(state: AgentState) -> dict[str, Any]:
 
     DB session for mutation tools is injected by agent routes via
     db_session_var before graph invoke — do not clear it here.
+    HarnessContext is set from trusted graph state (JWT-frozen at invoke).
     create_note / update_note call LangGraph interrupt() before side effects.
     """
-    tool_node = ToolNode(get_note_tools())
-    return await tool_node.ainvoke(state)
+    from ai.harness.context import HarnessContext, harness_context_var
+
+    token = harness_context_var.set(
+        HarnessContext(
+            workspace_id=str(state["workspace_id"]),
+            user_id=str(state["user_id"]),
+            role=str(state["role"]),
+        )
+    )
+    try:
+        tool_node = ToolNode(get_note_tools())
+        return await tool_node.ainvoke(state)
+    finally:
+        harness_context_var.reset(token)
 
 
 def should_continue(state: AgentState) -> str:

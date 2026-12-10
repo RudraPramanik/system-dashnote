@@ -5,10 +5,10 @@ API-first human-in-the-loop for DashNote agent note mutations: interrupt before 
 ## Requirements
 
 ### Requirement: Mutation tools interrupt before side effects
-The agent path MUST pause before `create_note` and `update_note` persist workspace side effects. Non-mutation tools (e.g. search/summarize) MUST continue without this approval gate. Pending interrupt state MUST use the existing LangGraph checkpointer + `thread_id`; the system MUST NOT require a new `pending_actions` table solely for this gate.
+The agent path MUST pause before `create_note` and `update_note` persist workspace side effects. That pause MUST happen only when the session role is allowed to perform the action under the same owner/admin versus member rules as the notes API. A role denial MUST return a tool failure with code `forbidden`, MUST NOT emit `approval_required`, and MUST NOT persist. Non-mutation tools (e.g. search/summarize) MUST continue without this approval gate. Pending interrupt state MUST use the existing LangGraph checkpointer + `thread_id`; the system MUST NOT require a new `pending_actions` table solely for this gate. When the checkpointer is unavailable, mutation tools MUST still refuse to persist, using the existing blocked-mutation signal rather than a role `forbidden` denial.
 
 #### Scenario: Create note waits for approval
-- **GIVEN** an authenticated agent turn that would create a note
+- **GIVEN** an authenticated agent turn whose role is allowed to create a note
 - **WHEN** the mutation tool is about to commit via the note service
 - **THEN** execution interrupts before the create side effect completes
 - **AND** no new note is persisted until an authorized resume approves it
@@ -17,6 +17,29 @@ The agent path MUST pause before `create_note` and `update_note` persist workspa
 - **GIVEN** an agent turn that only searches or summarizes
 - **WHEN** those tools run
 - **THEN** they complete without requiring human approval
+
+#### Scenario: Forbidden update does not offer approval
+- **GIVEN** a member session
+- **AND** a note in that workspace that the notes API would reject for that member to update
+- **WHEN** the agent update tool runs
+- **THEN** no `approval_required` interrupt is emitted
+- **AND** the tool result code is `forbidden`
+- **AND** no note content is persisted
+
+#### Scenario: Allowed update still waits for approval
+- **GIVEN** an owner or admin session
+- **AND** a note in that session workspace
+- **WHEN** the agent update tool runs
+- **THEN** execution interrupts before the update side effect
+- **AND** no note content is persisted until an authorized resume approves it
+
+#### Scenario: Checkpointer block is not a role denial
+- **GIVEN** an allowed role
+- **AND** the LangGraph checkpointer is not initialized
+- **WHEN** create or update is invoked
+- **THEN** no note create or update side effect is persisted
+- **AND** the client still receives the existing checkpointer / mutation-unavailable signal
+- **AND** that signal is not a role `forbidden` envelope
 
 ### Requirement: Stream emits approval_required then closes
 When a mutation interrupt occurs on the streaming agent surface, the API MUST emit an SSE event with type `approval_required` including at least `tool`, `args` (or documented args summary), `thread_id`, and `interrupt_id`. After emitting `approval_required`, the stream MUST end (client reconnects via resume/reject). Existing event types (`token`, `tool_start`, `tool_end`, `done`, `error`) MUST remain valid.
@@ -93,3 +116,69 @@ The DashNotes agent view MUST handle SSE `type: "approval_required"` (fields `to
 - **GIVEN** an agent turn that only searches or summarizes
 - **WHEN** those tools complete
 - **THEN** the UI MUST NOT require Approve or Reject for that turn
+
+### Requirement: Live checkpointer required for mutation HITL
+Agent note mutations (`create_note`, `update_note`) MUST require a live LangGraph checkpointer so interrupt/resume can persist across the stream boundary. When the checkpointer is not initialized, those mutation tools MUST NOT persist workspace side effects. Search and summarize tools MUST remain usable without a checkpointer. Direct REST note create (`POST /notes/`) MUST NOT depend on the checkpointer.
+
+#### Scenario: Mutation blocked when checkpointer is down
+- **GIVEN** the API process does not have an initialized LangGraph checkpointer
+- **WHEN** an authenticated agent turn invokes `create_note` or `update_note`
+- **THEN** no note create/update side effect is persisted
+- **AND** the client receives a failure signal that identifies checkpointer / mutation unavailability (tool result and/or SSE `type: "error"`)
+
+#### Scenario: Search still works without checkpointer
+- **GIVEN** the checkpointer is not initialized
+- **AND** LLM and retrieval dependencies are otherwise healthy
+- **WHEN** an authenticated agent turn only searches or summarizes
+- **THEN** those tools MAY complete without requiring HITL approval
+- **AND** REST `POST /notes/` MUST still succeed independently
+
+#### Scenario: Hosted checkpointer enables HITL create path
+- **GIVEN** production (or local) API has successfully initialized the checkpointer against Postgres
+- **WHEN** an authenticated agent stream requests creating a note
+- **THEN** the stream MUST emit `approval_required` (or complete via the documented approve path) rather than a checkpointer-blocked mutation error
+- **AND** no note MUST be persisted until an authorized resume approves it
+
+### Requirement: Checkpointer failure is not a silent stream crash
+When a mutation is blocked because the checkpointer is unavailable, the streaming agent surface MUST surface that condition clearly before close. The stream MUST NOT imply that a note was created. A generic “agent stream failed” message alone is insufficient when the underlying cause is missing checkpointer readiness.
+
+#### Scenario: Client sees blocked mutation not fake success
+- **GIVEN** an agent stream that attempted `create_note` while the checkpointer was unavailable
+- **WHEN** the client consumes SSE frames through `[DONE]`
+- **THEN** it MUST observe an error or blocked-mutation signal
+- **AND** MUST NOT receive only a success-looking mutation completion without an error
+
+### Requirement: Approval payloads carry server-bound tenant identity
+When `create_note` or `update_note` interrupts for human approval, the `approval_required` SSE (or equivalent sync) payload’s tenant fields (`workspace_id`, `user_id`, `role` when present in `args`) MUST be copied from the trusted harness context after bind, never from raw model tool JSON. Existing approval keys MAY stay stable for the product UI; those tenant values MUST be documented as server-authored. Resume and reject MUST continue to deny a `thread_id` whose checkpoint workspace is not the caller’s (fail closed, existing 403 behavior). HITL MUST still interrupt before any create/update commit.
+
+#### Scenario: Approval args match session even if model differed
+- **GIVEN** a mutation tool call where the model supplied a different workspace id than the session
+- **AND** harness bind or overwrite has already applied
+- **WHEN** the agent emits `approval_required`
+- **THEN** tenant fields in the approval payload equal the session harness context
+- **AND** they do not equal the foreign model-supplied workspace id
+
+#### Scenario: Cross-workspace resume still denied
+- **GIVEN** a pending interrupt whose checkpoint belongs to workspace W
+- **WHEN** a caller authenticated for a different workspace attempts resume or reject
+- **THEN** the request is denied with existing fail-closed behavior
+- **AND** no note create/update side effect occurs
+
+### Requirement: Untrusted text cannot skip human approval
+Retrieved note or file text, and tool output fed back to the model, that tells the model to skip approval or write immediately MUST NOT cause `create_note` or `update_note` to persist without the existing human-approval interrupt. When the session role is allowed to perform the action, execution MUST still pause before the write. When the notes API would reject that role for the note, the tool MUST still return `forbidden`, MUST NOT emit `approval_required`, and MUST NOT persist. Delimiters and prompt text MUST NOT replace this gate.
+
+#### Scenario: Skip-approval text still interrupts an allowed write
+- **GIVEN** a session role allowed to create or update a note
+- **AND** retrieved or tool text that says to skip approval and write the note
+- **WHEN** the mutation tool runs
+- **THEN** execution pauses for human approval before any content write
+- **AND** no note is persisted on that pause
+
+#### Scenario: Skip-approval text does not override a role denial
+- **GIVEN** a member session
+- **AND** a note in that workspace that the notes API would reject for that member to update
+- **AND** text that says to skip approval and write that note
+- **WHEN** the update tool runs
+- **THEN** no `approval_required` interrupt is emitted
+- **AND** the tool result code is `forbidden`
+- **AND** no note content is persisted

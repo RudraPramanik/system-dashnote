@@ -21,7 +21,7 @@ HITL SSE contract:
 Security:
   workspace_id from JWT only — never from request body.
   ctx frozen to primitives before any async operation.
-  db_session_var set before graph invocation for mutation tools.
+  db_session_var + harness_context_var set before graph invocation.
   Resume/reject re-validate thread + checkpoint workspace ownership.
 """
 from __future__ import annotations
@@ -37,6 +37,19 @@ from langgraph.types import Command
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from redis.asyncio import Redis
+
+from ai.harness.control_plane import (
+    LLMUnavailableError,
+    bind_agent_harness,
+    budget_denied_from,
+    budget_error_payload,
+    denial_message,
+    is_provider_unavailable,
+    provider_unavailable_message,
+    reset_agent_harness,
+    retry_after_header,
+)
 from ai.hitl import approval_event_from_interrupt, extract_interrupts
 from ai_routes.sse_heartbeat import iter_with_heartbeat
 from ai.memory.service import ThreadService
@@ -48,15 +61,11 @@ from ai.tools.note_tools import (
 from ai.workflows.workspace_assistant import get_workspace_assistant
 from ai_memory.repository import ThreadRepository
 from core.database.session import get_session
+from core.redis.deps import get_redis_connection
 from core.security.context import RequestContext
 from core.security.dependency import get_current_context
 from observability.metrics import inc_agent_interrupt
 from observability.tracing import current_trace_id, mark_first_token, start_trace
-from shared.llm.fallback import (
-    LLM_UNAVAILABLE_MESSAGE,
-    LLMUnavailableError,
-    is_model_gone,
-)
 from shared.llm.retry import RETRYABLE_EXCEPTIONS
 
 router = APIRouter(prefix="/ai", tags=["ai-agent"])
@@ -137,6 +146,14 @@ def _agent_trace_meta(
 
 def _mark_approval_required() -> None:
     inc_agent_interrupt()
+
+
+def _budget_http(decision) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=denial_message(decision),
+        headers=retry_after_header(decision),
+    )
 
 
 async def _resolve_thread_id(
@@ -316,6 +333,7 @@ async def agent_chat(
     body: AgentRequest,
     ctx: RequestContext = Depends(get_current_context),
     db: AsyncSession = Depends(get_session),
+    redis: Redis | None = Depends(get_redis_connection),
 ) -> AgentResponse | ApprovalRequiredResponse:
     """
     Invoke the workspace assistant agent.
@@ -343,6 +361,12 @@ async def agent_chat(
         ) from e
 
     token = db_session_var.set(db)
+    harness = bind_agent_harness(
+        workspace_id=workspace_id,
+        user_id=user_id,
+        role=role,
+        redis=redis,
+    )
 
     try:
         async with start_trace(
@@ -370,7 +394,7 @@ async def agent_chat(
             except LLMUnavailableError as e:
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=str(e),
+                    detail=provider_unavailable_message(e),
                 ) from e
             except RuntimeError as e:
                 raise HTTPException(
@@ -384,9 +408,12 @@ async def agent_chat(
                 )
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="LLM temporarily unavailable; retry shortly",
+                    detail=provider_unavailable_message(e),
                 ) from e
             except Exception as e:
+                denied = budget_denied_from(e)
+                if denied is not None:
+                    raise _budget_http(denied.decision) from denied
                 logger.error(
                     "Agent invocation failed",
                     extra={"workspace_id": workspace_id, "error": str(e)},
@@ -435,6 +462,7 @@ async def agent_chat(
                 trace_id=current_trace_id(trace),
             )
     finally:
+        reset_agent_harness(harness)
         db_session_var.reset(token)
 
 
@@ -443,6 +471,7 @@ async def agent_chat_stream(
     body: AgentRequest,
     ctx: RequestContext = Depends(get_current_context),
     db: AsyncSession = Depends(get_session),
+    redis: Redis | None = Depends(get_redis_connection),
 ) -> StreamingResponse:
     """
     Stream agent execution events via SSE.
@@ -473,6 +502,12 @@ async def agent_chat_stream(
 
     async def generate():
         token = db_session_var.set(db)
+        harness = bind_agent_harness(
+            workspace_id=workspace_id,
+            user_id=user_id,
+            role=role,
+            redis=redis,
+        )
         try:
             async with start_trace(
                 "agent.turn",
@@ -601,10 +636,15 @@ async def agent_chat_stream(
                     yield frame
 
         except Exception as e:
+            denied = budget_denied_from(e)
+            if denied is not None:
+                yield f"data: {json.dumps(budget_error_payload(denied.decision))}\n\n"
+                yield "data: [DONE]\n\n"
+                return
             logger.exception("Agent stream failed")
             err_text = str(e).lower()
-            if isinstance(e, LLMUnavailableError) or is_model_gone(e):
-                err_message = LLM_UNAVAILABLE_MESSAGE
+            if is_provider_unavailable(e):
+                err_message = provider_unavailable_message(e)
             elif "checkpointer" in err_text:
                 err_message = MUTATION_CHECKPOINTER_SSE_ERROR
             else:
@@ -616,6 +656,7 @@ async def agent_chat_stream(
             yield f"data: {json.dumps(error_payload)}\n\n"
             yield "data: [DONE]\n\n"
         finally:
+            reset_agent_harness(harness)
             db_session_var.reset(token)
 
     return StreamingResponse(
@@ -634,6 +675,7 @@ async def agent_resume(
     body: AgentResumeRequest,
     ctx: RequestContext = Depends(get_current_context),
     db: AsyncSession = Depends(get_session),
+    redis: Redis | None = Depends(get_redis_connection),
 ) -> AgentResponse | ApprovalRequiredResponse:
     """Approve a pending mutation interrupt and continue the agent graph."""
     workspace_id = str(ctx.workspace_id)
@@ -648,6 +690,12 @@ async def agent_resume(
     )
 
     token = db_session_var.set(db)
+    harness = bind_agent_harness(
+        workspace_id=workspace_id,
+        user_id=user_id,
+        role=role,
+        redis=redis,
+    )
     try:
         async with start_trace(
             "agent.turn",
@@ -678,6 +726,14 @@ async def agent_resume(
             except HTTPException:
                 raise
             except Exception as e:
+                denied = budget_denied_from(e)
+                if denied is not None:
+                    raise _budget_http(denied.decision) from denied
+                if is_provider_unavailable(e):
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail=provider_unavailable_message(e),
+                    ) from e
                 logger.error(
                     "Agent resume failed",
                     extra={"workspace_id": workspace_id, "error": str(e)},
@@ -710,6 +766,7 @@ async def agent_resume(
                 trace_id=current_trace_id(trace),
             )
     finally:
+        reset_agent_harness(harness)
         db_session_var.reset(token)
 
 
@@ -732,6 +789,13 @@ async def agent_reject(
     )
 
     token = db_session_var.set(db)
+    # Reject skips AI request budget spend (9H.4.2); bind context only.
+    harness = bind_agent_harness(
+        workspace_id=workspace_id,
+        user_id=user_id,
+        role=role,
+        with_budget_redis=False,
+    )
     try:
         async with start_trace(
             "agent.turn",
@@ -789,4 +853,5 @@ async def agent_reject(
                 trace_id=current_trace_id(trace),
             )
     finally:
+        reset_agent_harness(harness)
         db_session_var.reset(token)

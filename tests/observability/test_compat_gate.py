@@ -3,11 +3,35 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from ai_routes.agent import AgentResponse, ApprovalRequiredResponse
 from ai_routes.chat import ChatResponse
 from core import health as health_mod
 
 _REPO = Path(__file__).resolve().parents[2]
+
+
+def _strip_yaml_hash_comments(text: str) -> str:
+    """Drop `# ...` comments so documentation mentions are not treated as steps."""
+    out: list[str] = []
+    for line in text.splitlines():
+        code, _sep, _comment = line.partition("#")
+        out.append(code.rstrip())
+    return "\n".join(out)
+
+
+def _assert_thin_ci_fixture_only(ci: str) -> None:
+    """Fail if thin CI executable content runs live/judge lanes instead of fixture."""
+    executable = _strip_yaml_hash_comments(ci)
+    assert "evals/run_eval.py --mode fixture" in executable
+    assert "run_langfuse_faithfulness" not in executable
+    assert "langfuse" not in executable.lower()
+    assert "--mode live" not in executable
+    assert "run_ragas" not in executable
+    assert "ragas" not in executable.lower()
+    assert "requirements-ragas" not in executable
+    assert "run_quality" not in executable
+    assert "/ai/feedback" not in executable
 
 
 def test_chat_required_fields_unchanged() -> None:
@@ -59,12 +83,19 @@ def test_health_hard_gate_is_db_and_redis_only() -> None:
 
 def test_ci_fixture_eval_has_no_langfuse_judge() -> None:
     ci = (_REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "evals/run_eval.py --mode fixture" in ci
-    assert "run_langfuse_faithfulness" not in ci
-    assert "langfuse" not in ci.lower()
-    assert "--mode live" not in ci
-    assert "run_ragas" not in ci
-    assert "ragas" not in ci.lower()
-    assert "requirements-ragas" not in ci
-    assert "run_quality" not in ci
-    assert "/ai/feedback" not in ci
+    _assert_thin_ci_fixture_only(ci)
+
+
+def test_ci_guard_rejects_executable_live_mode() -> None:
+    bad = """
+name: ci
+jobs:
+  test:
+    steps:
+      - name: Fixture evals
+        run: python evals/run_eval.py --mode fixture
+      - name: Live evals
+        run: python evals/run_eval.py --mode live
+"""
+    with pytest.raises(AssertionError):
+        _assert_thin_ci_fixture_only(bad)

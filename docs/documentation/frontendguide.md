@@ -182,7 +182,7 @@ After create/update, the API may enqueue embedding. Treat new notes as **indexin
 | `POST` | `/files/upload` | Multipart upload: `file` + form `is_private` (default true), `description` |
 | `GET` | `/files/` | List (paginated `items` + `total`) |
 | `GET` | `/files/admin/all` | Admin/owner broader list |
-| `GET` | `/files/{file_id}` | Metadata + `download_url`; includes `summary`, `tags`, truncated `extracted_text` (max 8000 chars) |
+| `GET` | `/files/{file_id}` | Metadata + `download_url`; includes `summary`, `tags`, `indexing_status`, `indexing_error`, truncated `extracted_text` (max 8000 chars) |
 | `GET` | `/files/{file_id}/download` | Download bytes when no presigned URL |
 | `PATCH` | `/files/{file_id}` | Update name / privacy / description |
 | `DELETE` | `/files/{file_id}` | Delete |
@@ -204,9 +204,9 @@ await fetch(`${API_BASE}/files/upload`, {
 });
 ```
 
-After upload, workers may extract text and run automation (~tens of seconds). Poll `GET /files/{id}` for `summary` / `tags` / `extracted_text`. List endpoints return `summary` and `tags` but set `extracted_text` to null. Do **not** send `file_id` or `workspace_id` on `/ai/*` — Chat and Agent search indexed files automatically.
+After upload, workers extract text and embed it. Poll `GET /files/{id}` on `indexing_status` while it is `pending`, `extracting`, or `embedding`, and stop on `ready` or `failed`. On `failed`, show `indexing_error` and stop. On `ready`, stop even if `tags` are still empty. `null` `indexing_status` is a legacy row: use a short lag copy, not a forever “Indexing…” badge. Notes have no `indexing_status`; keep that short lag copy after create or update. List endpoints return `summary`, `tags`, `indexing_status`, and `indexing_error`, and set `extracted_text` to null. Do **not** send `file_id` or `workspace_id` on `/ai/*` — Chat and Agent stay separate routes and search indexed files automatically.
 
-**OpenAPI `FileResponse` extra fields:** `summary` (nullable), `tags` (string list), `extracted_text` (nullable; detail only).
+**OpenAPI `FileResponse` extra fields:** `summary` (nullable), `tags` (string list), `extracted_text` (nullable; detail only), `indexing_status` (`pending` | `extracting` | `embedding` | `ready` | `failed` | null), `indexing_error` (nullable reason code).
 
 ### 4.4 Workspaces & members
 
@@ -389,9 +389,9 @@ After a successful chat or agent turn, the client MAY call `POST /ai/feedback`. 
 
 ### 6.1 Indexing lag
 
-After **note create/update** or **file upload**, embedding/automation runs in the worker. RAG/search may miss new content for a short window (often ~30–60s for files/metadata demos). After that, Fast RAG and the agent search **indexed files as well as notes**.
+After **note create/update**, embedding runs in the worker. Notes do not expose `indexing_status`. Use a short lag copy, then idle. Do not invent a forever “Indexing…” badge because the note field is absent.
 
-**UI:** Use a **brief** lag copy after create/upload. Do **not** show a permanent “Indexing…” badge solely because `indexing_status` is absent (OpenAPI does not list it). When `extracted_text` or `summary` is present on the file, show that output. Avoid claiming “AI is broken” while vectors are still catching up.
+After **file upload**, refetch `GET /files/{id}` while `indexing_status` is `pending`, `extracting`, or `embedding`. Stop on `ready` or `failed`. On `failed`, surface `indexing_error` and stop. On `ready`, stop even if `tags` are still empty, and show `summary` or an extracted preview when those fields are present. A file with `indexing_status` null is a legacy row: brief lag copy, then idle. Once status is `ready`, Fast RAG and the agent search that file as well as notes. Do **not** send `workspace_id` or `file_id` on `/ai/*`. Chat and Agent remain separate routes.
 
 ### 6.2 Rate limits (`429`)
 

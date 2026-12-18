@@ -131,6 +131,25 @@ git pull
 
 Scripts read credentials only via compose `env_file: .env`. They never embed secrets.
 
+### 3.1 File indexing release (`c4d5e6f7a8b9`)
+
+This release adds nullable `files.indexing_status` and `files.indexing_error`. Use the sequence in section 3: `migrate.sh` runs `alembic upgrade head` (including `c4d5e6f7a8b9`) **before** `up.sh` recreates `api` and `worker` together. Recreating those processes first makes them read columns the database does not have yet.
+
+`GET /health` stays Postgres and Redis. Qdrant and the embedding provider stay soft (`GET /health/ai`).
+
+Optional bounds (same numbers if a production `.env` omits them). Do not set them under `environment:` in `docker-compose.prod.yml`:
+
+```
+PDF_MAX_PAGES=30
+PDF_PARSE_TIMEOUT_SECONDS=45
+FILE_INDEX_MAX_CHARS=80000
+EMBEDDING_BATCH_TIMEOUT_SECONDS=20
+```
+
+Files uploaded before this release that never landed in `files_chunks` are not backfilled. Re-upload them after the worker is on this image. `POST /ai/chat`, `POST /ai/chat/stream`, `POST /ai/agent`, and `POST /ai/agent/stream` stay separate. Clients do not send `workspace_id` on `/ai/*`.
+
+Rollback: prefer a forward fix. Pinning the previous image is safe while the new columns remain. Do not downgrade `c4d5e6f7a8b9` while the new API or worker is running.
+
 ## 4. Rollback
 
 1. Check out or pull the previous known-good commit **or** set `IMAGE` / retag to the previous image.

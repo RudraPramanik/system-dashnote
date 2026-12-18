@@ -107,7 +107,7 @@ Multi-tenant note **and file** embeddings: chunk → Redis cache → LiteLLM →
 | `generate_file_metadata` | LLM summary + tags → `files.summary`, `files.tags` | **None** — additive metadata |
 | `generate_note_tags` | LLM tags → `notes.tags` | **None** — additive metadata |
 
-**File upload pipeline:** upload → `FileUploadedEvent` → worker downloads via `get_storage()` → `FileParsingEngine.extract_text()` (executor) → persist `files.extracted_text` → fan-out `index_file_chunks` + `generate_file_metadata`.
+**File upload pipeline:** upload → `FileUploadedEvent` → worker downloads via `get_storage()` → PDF text in a killable child process (page budget + deadline; other types use `FileParsingEngine.extract_text()`) → persist `files.extracted_text` → `indexing_status` `failed` or fan-out `index_file_chunks` + `generate_file_metadata`. Embed batches use a wall clock and cache each successful batch. File vectors stay in `files_chunks`.
 
 ### Messy-data pipeline
 
@@ -120,12 +120,13 @@ Upload (bytes + MIME sniff)
 Object storage  +  Postgres file row
         │
         ▼
-ARQ worker: FileParsingEngine.extract_text()
-   unsupported / empty / corrupt ──► extracted_text = "" (safe)
-   PDF / DOCX / HTML / text/*   ──► extracted_text
+ARQ worker: PDF child process (page budget, kill on deadline) or FileParsingEngine
+   unsupported / empty / scanned ──► indexing_status=failed, error=no_text
+   parse timeout / parse error   ──► indexing_status=failed (parse_timeout | parse_failed)
+   PDF / DOCX / HTML / text/*    ──► extracted_text
         │
         ▼
-index_file_chunks → files_chunks (Qdrant)
+index_file_chunks (bounded batches) → files_chunks (Qdrant) → indexing_status=ready
 generate_file_metadata (capped tokens)
         │
         ▼
@@ -136,7 +137,7 @@ WorkspaceVectorSearch merges notes_chunks + files_chunks → RAG citations
 
 **Note create pipeline:** commit → `embed_note_task` (Slice 1) + `NoteCreatedEvent` → `handle_note_created` → fan-out `generate_note_tags`.
 
-**Models:** `files`: `extracted_text`, `summary`, `tags` (migration `95fb65156e52`). `notes`: `tags` (`JSONB`, default `[]`, migration `6ee79b0f52a3`). Deps: `pypdf`, `python-docx`, `beautifulsoup4`, `lxml`.
+**Models:** `files`: `extracted_text`, `summary`, `tags` (migration `95fb65156e52`); `indexing_status`, `indexing_error` nullable with no default (migration `c4d5e6f7a8b9`). `notes`: `tags` (`JSONB`, default `[]`, migration `6ee79b0f52a3`). Deps: `pypdf`, `python-docx`, `beautifulsoup4`, `lxml`. No OCR.
 
 **Governance (7.4) — `AutomationDecisionEngine`:**
 

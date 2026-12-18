@@ -55,6 +55,7 @@ services:
     environment:
       DEBUG: "false"
       # NO DATABASE_URL, REDIS_URL, QDRANT_URL overrides here — all from .env
+      # File-index bounds stay in .env or Settings defaults. Do not set them here.
     expose:
       - "8000"
     restart: unless-stopped
@@ -74,6 +75,7 @@ services:
     env_file: .env
     environment:
       DEBUG: "false"
+      # File-index bounds stay in .env or Settings defaults. Do not set them here.
     depends_on:
       api:
         condition: service_healthy

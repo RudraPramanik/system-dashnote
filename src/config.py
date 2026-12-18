@@ -123,6 +123,12 @@ class Settings(BaseSettings):
     CHUNK_OVERLAP: int = 150
     CHUNK_MIN_LENGTH: int = 50
 
+    # PDF ingest bounds. A prefix that finishes is better than a job that never upserts.
+    PDF_MAX_PAGES: int = 30
+    PDF_PARSE_TIMEOUT_SECONDS: int = 45
+    FILE_INDEX_MAX_CHARS: int = 80000
+    EMBEDDING_BATCH_TIMEOUT_SECONDS: int = 20
+
     # ── : ARQ Background Worker ──────────────────────────
     ARQ_REDIS_URL: str = ""               # falls back to REDIS_URL if empty
     WORKER_MAX_JOBS: int = 5              # tune to your OpenAI tier TPM limit

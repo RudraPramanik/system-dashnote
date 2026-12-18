@@ -21,6 +21,49 @@ from pydantic import BaseModel, Field as PydanticField
 
 logger = logging.getLogger(__name__)
 
+_INDEX_MAX_TRIES = 2
+
+
+def _job_try(ctx: dict) -> int:
+    try:
+        return int(ctx.get("job_try") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+async def _set_indexing_status(
+    file_id: str,
+    workspace_id: str,
+    *,
+    status: str,
+    error: str | None,
+) -> None:
+    """Persist indexing state. Failures are logged and never re-raised."""
+    import uuid
+
+    import sqlalchemy as sa
+
+    from core.database.session import AsyncSessionLocal
+
+    try:
+        async with AsyncSessionLocal() as db:
+            from files.models import File
+
+            await db.execute(
+                sa.update(File)
+                .where(
+                    File.id == uuid.UUID(file_id),
+                    File.workspace_id == int(workspace_id),
+                )
+                .values(indexing_status=status, indexing_error=error)
+            )
+            await db.commit()
+    except Exception as exc:
+        logger.error(
+            "indexing status update failed",
+            extra={"file_id": file_id, "status": status, "error": str(exc)},
+        )
+
 
 class FileMetadataAnalysis(BaseModel):
     """Structured output for file metadata generation."""
@@ -104,7 +147,28 @@ async def handle_file_uploaded(ctx: dict, *, event_data: dict) -> None:
         )
         return
 
-    # Step 2: Download file binary from storage
+    from config import get_settings
+    from shared.contracts.file_indexing import (
+        AI_UNAVAILABLE,
+        EMBED_FAILED,
+        EXTRACTING,
+        FAILED,
+        NO_TEXT,
+        PARSE_FAILED,
+        VECTOR_STORE_UNAVAILABLE,
+    )
+
+    settings = get_settings()
+    await _set_indexing_status(
+        file_id, workspace_id, status=EXTRACTING, error=None
+    )
+    if not settings.ai_enabled:
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=AI_UNAVAILABLE
+        )
+        return
+
+    # Download, then extract. PDF uses a killable child process.
     try:
         storage = get_storage()
         file_bytes = await storage.download(file_record.storage_key)
@@ -113,27 +177,43 @@ async def handle_file_uploaded(ctx: dict, *, event_data: dict) -> None:
             "handle_file_uploaded: storage download failed",
             extra={"file_id": file_id, "error": str(e)},
         )
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=PARSE_FAILED
+        )
         return
 
-    # Step 3: Extract text (CPU-bound — run in executor)
+    mime = (file_record.mime_type or mime_type or "").lower().strip()
+    extracted_text = ""
     try:
-        loop = asyncio.get_event_loop()
-        extracted_text = await loop.run_in_executor(
-            None,
-            functools.partial(
-                FileParsingEngine.extract_text,
-                file_bytes,
-                file_record.mime_type,
-            ),
-        )
+        if mime == "application/pdf":
+            from shared.utils.pdf_extract import extract_pdf_bounded
+
+            extracted_text, parse_error = await extract_pdf_bounded(file_bytes)
+            if parse_error:
+                await _set_indexing_status(
+                    file_id, workspace_id, status=FAILED, error=parse_error
+                )
+                return
+        else:
+            loop = asyncio.get_running_loop()
+            extracted_text = await loop.run_in_executor(
+                None,
+                functools.partial(
+                    FileParsingEngine.extract_text,
+                    file_bytes,
+                    file_record.mime_type,
+                ),
+            )
     except Exception as e:
         logger.error(
             "handle_file_uploaded: text extraction failed",
             extra={"file_id": file_id, "mime_type": file_record.mime_type, "error": str(e)},
         )
-        extracted_text = ""   # non-fatal — continue without text
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=PARSE_FAILED
+        )
+        return
 
-    # Step 4: Persist extracted_text to DB
     async with AsyncSessionLocal() as db:
         try:
             from files.models import File
@@ -159,33 +239,71 @@ async def handle_file_uploaded(ctx: dict, *, event_data: dict) -> None:
                 "handle_file_uploaded: DB update failed",
                 extra={"file_id": file_id, "error": str(e)},
             )
+            await _set_indexing_status(
+                file_id, workspace_id, status=FAILED, error=PARSE_FAILED
+            )
             return
 
-    # --- AI Slice 7.3: fan-out to indexing and metadata ---
+    if not extracted_text or not extracted_text.strip():
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=NO_TEXT
+        )
+        return
+
     arq_pool = ctx.get("arq_pool")
-    if arq_pool and extracted_text:
+
+    async def _enqueue_metadata() -> None:
+        if not arq_pool:
+            return
+        await arq_pool.enqueue_job(
+            "generate_file_metadata",
+            file_id=file_id,
+            workspace_id=workspace_id,
+        )
+
+    if not settings.qdrant_enabled:
+        await _set_indexing_status(
+            file_id,
+            workspace_id,
+            status=FAILED,
+            error=VECTOR_STORE_UNAVAILABLE,
+        )
         try:
-            await arq_pool.enqueue_job(
-                "index_file_chunks",
-                file_id=file_id,
-                workspace_id=workspace_id,
-                created_by=event_data.get("uploaded_by", ""),
-                is_private=event_data.get("is_private", False),
-            )
-            await arq_pool.enqueue_job(
-                "generate_file_metadata",
-                file_id=file_id,
-                workspace_id=workspace_id,
-            )
-            logger.info(
-                "handle_file_uploaded: fan-out jobs enqueued",
-                extra={"file_id": file_id},
-            )
+            await _enqueue_metadata()
         except Exception as e:
             logger.error(
-                "handle_file_uploaded: fan-out enqueue failed",
+                "handle_file_uploaded: metadata enqueue failed",
                 extra={"error": str(e)},
             )
+        return
+
+    if not arq_pool:
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=EMBED_FAILED
+        )
+        return
+
+    try:
+        await arq_pool.enqueue_job(
+            "index_file_chunks",
+            file_id=file_id,
+            workspace_id=workspace_id,
+            created_by=event_data.get("uploaded_by", ""),
+            is_private=event_data.get("is_private", False),
+        )
+        await _enqueue_metadata()
+        logger.info(
+            "handle_file_uploaded: fan-out jobs enqueued",
+            extra={"file_id": file_id},
+        )
+    except Exception as e:
+        logger.error(
+            "handle_file_uploaded: fan-out enqueue failed",
+            extra={"error": str(e)},
+        )
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=EMBED_FAILED
+        )
 
 
 async def handle_note_created(ctx: dict, *, event_data: dict) -> None:
@@ -255,9 +373,32 @@ async def index_file_chunks(
     from config import get_settings
     from core.database.session import AsyncSessionLocal
 
+    from shared.contracts.file_indexing import (
+        AI_UNAVAILABLE,
+        EMBED_FAILED,
+        EMBED_TIMEOUT,
+        EMBEDDING,
+        FAILED,
+        NO_TEXT,
+        READY,
+        VECTOR_STORE_UNAVAILABLE,
+    )
+
     settings = get_settings()
-    if not settings.ai_enabled or not settings.qdrant_enabled:
+    if not settings.ai_enabled:
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=AI_UNAVAILABLE
+        )
         return
+    if not settings.qdrant_enabled:
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=VECTOR_STORE_UNAVAILABLE
+        )
+        return
+
+    await _set_indexing_status(
+        file_id, workspace_id, status=EMBEDDING, error=None
+    )
 
     file_name = "Untitled File"
     extracted_text = None
@@ -277,12 +418,19 @@ async def index_file_chunks(
                 file_name = row.name or file_name
         except Exception as e:
             logger.error("index_file_chunks: DB load failed", extra={"error": str(e)})
+            await _set_indexing_status(
+                file_id, workspace_id, status=FAILED, error=EMBED_FAILED
+            )
             return
 
     if not extracted_text or not extracted_text.strip():
         logger.info("index_file_chunks: no text to index", extra={"file_id": file_id})
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=NO_TEXT
+        )
         return
 
+    content = extracted_text[: settings.FILE_INDEX_MAX_CHARS]
     try:
         provider = await get_embedding_provider()
         pipeline = EmbeddingPipeline(provider=provider, redis=ctx.get("redis"))
@@ -292,14 +440,20 @@ async def index_file_chunks(
             created_by=created_by,
             is_private=is_private,
             title=file_name,
-            content=extracted_text,
+            content=content,
             metadata={"source_type": "file", "title": file_name},
         )
         if not result.embedded_chunks:
+            await _set_indexing_status(
+                file_id, workspace_id, status=FAILED, error=EMBED_FAILED
+            )
             return
 
         indexer = FileVectorIndexer(workspace_id)
         count = await indexer.index_file_chunks(file_id, result.embedded_chunks)
+        await _set_indexing_status(
+            file_id, workspace_id, status=READY, error=None
+        )
         logger.info(
             "index_file_chunks complete",
             extra={
@@ -309,11 +463,27 @@ async def index_file_chunks(
             },
         )
     except Exception as e:
+        from ai.embeddings.base import EmbeddingProviderError
+        from ai.retrieval.errors import VectorStoreError
+
         logger.error(
             "index_file_chunks failed",
-            extra={"file_id": file_id, "error": str(e)},
+            extra={"file_id": file_id, "error": str(e), "job_try": _job_try(ctx)},
         )
-        raise
+        retryable = False
+        error_code = EMBED_FAILED
+        if isinstance(e, EmbeddingProviderError):
+            retryable = bool(e.retryable)
+            if e.timed_out:
+                error_code = EMBED_TIMEOUT
+        elif isinstance(e, VectorStoreError):
+            retryable = bool(e.retryable)
+            error_code = VECTOR_STORE_UNAVAILABLE
+        if retryable and _job_try(ctx) < _INDEX_MAX_TRIES:
+            raise
+        await _set_indexing_status(
+            file_id, workspace_id, status=FAILED, error=error_code
+        )
 
 
 async def generate_file_metadata(
@@ -412,6 +582,7 @@ async def generate_file_metadata(
                     File.id == uuid.UUID(file_id),
                     File.workspace_id == int(workspace_id),
                 )
+                # Metadata must not touch indexing_status or indexing_error.
                 .values(summary=parsed.summary, tags=parsed.tags)
             )
             await db.commit()

@@ -1,7 +1,6 @@
 import logging
 from uuid import UUID
 
-from config import settings
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import Response, StreamingResponse
 from sqlalchemy import func, select
@@ -91,29 +90,29 @@ async def upload_file(
         storage_key=key,
     )
 
-    # --- AI Slice 7: emit file uploaded event ---
-    if settings.ai_enabled:
-        try:
-            from shared.events.bus import emit_event
-            from shared.events.definitions import FileUploadedEvent
+    # Always enqueue. The worker sets a terminal indexing_status, including
+    # ai_unavailable when AI is off. A dropped event must not fail this response.
+    try:
+        from shared.events.bus import emit_event
+        from shared.events.definitions import FileUploadedEvent
 
-            await emit_event(
-                FileUploadedEvent(
-                    workspace_id=str(ctx.workspace_id),
-                    file_id=str(record.id),
-                    uploaded_by=str(ctx.user_id),
-                    file_name=record.name,
-                    mime_type=record.mime_type,
-                    size_bytes=record.size_bytes,
-                    is_private=record.is_private,
-                ),
-                request.app.state.arq_pool,
-            )
-        except Exception:
-            logger.warning(
-                "FileUploadedEvent emission failed",
-                extra={"file_id": str(record.id)},
-            )
+        await emit_event(
+            FileUploadedEvent(
+                workspace_id=str(ctx.workspace_id),
+                file_id=str(record.id),
+                uploaded_by=str(ctx.user_id),
+                file_name=record.name,
+                mime_type=record.mime_type,
+                size_bytes=record.size_bytes,
+                is_private=record.is_private,
+            ),
+            request.app.state.arq_pool,
+        )
+    except Exception:
+        logger.warning(
+            "FileUploadedEvent emission failed",
+            extra={"file_id": str(record.id)},
+        )
 
     return _to_response(record, storage)
 

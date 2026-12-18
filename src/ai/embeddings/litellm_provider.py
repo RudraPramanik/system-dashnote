@@ -12,6 +12,7 @@ Switch to Cohere: cohere/embed-english-v3.0
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 
@@ -65,6 +66,7 @@ class LiteLLMEmbeddingProvider(BaseEmbeddingProvider):
         self._dimension = settings.EMBEDDING_DIMENSION
         self._batch_size = settings.EMBEDDING_BATCH_SIZE
         self._max_retries = settings.EMBEDDING_MAX_RETRIES
+        self._batch_timeout = float(settings.EMBEDDING_BATCH_TIMEOUT_SECONDS)
         from shared.llm.env import configure_litellm_env
 
         configure_litellm_env(settings)
@@ -98,7 +100,18 @@ class LiteLLMEmbeddingProvider(BaseEmbeddingProvider):
         all_vectors: list[EmbeddingVector] = []
         for i in range(0, len(clean_texts), self._batch_size):
             batch = clean_texts[i : i + self._batch_size]
-            vectors = await self._embed_batch_with_retry(batch)
+            try:
+                vectors = await asyncio.wait_for(
+                    self._embed_batch_with_retry(batch),
+                    timeout=self._batch_timeout,
+                )
+            except TimeoutError as exc:
+                raise EmbeddingProviderError(
+                    message=f"embedding batch exceeded {self._batch_timeout}s",
+                    provider=self._model,
+                    retryable=True,
+                    timed_out=True,
+                ) from exc
             all_vectors.extend(vectors)
 
         return all_vectors
@@ -142,6 +155,7 @@ class LiteLLMEmbeddingProvider(BaseEmbeddingProvider):
             response = await litellm.aembedding(
                 model=self._model,
                 input=texts,
+                timeout=self._batch_timeout,
             )
             latency_ms = (time.monotonic() - start) * 1000
             logger.debug(

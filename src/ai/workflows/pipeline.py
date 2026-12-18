@@ -130,19 +130,24 @@ class EmbeddingPipeline:
         chunks_from_cache = len(chunks) - len(uncached_indices)
 
         if uncached_indices:
-            uncached_texts = [chunks[i].text for i in uncached_indices]
-            try:
-                new_vectors = await self._provider.embed_texts(uncached_texts)
-            except EmbeddingProviderError:
-                raise
+            from config import get_settings
 
-            for local_idx, chunk_idx in enumerate(uncached_indices):
-                vector = new_vectors[local_idx]
-                vectors_by_index[chunk_idx] = vector
-                if self._redis:
-                    await embedding_cache.cache_vector(
-                        chunks[chunk_idx].text, vector, self._redis
-                    )
+            batch_size = max(1, int(get_settings().EMBEDDING_BATCH_SIZE))
+            for start in range(0, len(uncached_indices), batch_size):
+                slice_indices = uncached_indices[start : start + batch_size]
+                uncached_texts = [chunks[i].text for i in slice_indices]
+                try:
+                    new_vectors = await self._provider.embed_texts(uncached_texts)
+                except EmbeddingProviderError:
+                    raise
+
+                for local_idx, chunk_idx in enumerate(slice_indices):
+                    vector = new_vectors[local_idx]
+                    vectors_by_index[chunk_idx] = vector
+                    if self._redis:
+                        await embedding_cache.cache_vector(
+                            chunks[chunk_idx].text, vector, self._redis
+                        )
 
         embedded: list[EmbeddedChunk] = []
         for i, chunk in enumerate(chunks):

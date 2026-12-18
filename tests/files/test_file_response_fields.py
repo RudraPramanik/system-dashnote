@@ -46,6 +46,8 @@ def test_file_response_includes_summary_tags_and_nullable_extracted():
     assert dumped["summary"] == "A short summary."
     assert dumped["tags"] == ["ml", "llm"]
     assert dumped["extracted_text"] is None
+    assert dumped["indexing_status"] is None
+    assert dumped["indexing_error"] is None
 
 
 def test_to_response_detail_truncates_list_omits_extracted():
@@ -65,6 +67,8 @@ def test_to_response_detail_truncates_list_omits_extracted():
         summary="A short summary.",
         tags=["ml"],
         extracted_text="x" * (EXTRACTED_TEXT_DETAIL_MAX + 500),
+        indexing_status="embedding",
+        indexing_error=None,
     )
     storage = MagicMock()
     storage.presigned_url.return_value = None
@@ -73,5 +77,36 @@ def test_to_response_detail_truncates_list_omits_extracted():
     assert listing.extracted_text is None
     assert listing.summary == "A short summary."
     assert listing.tags == ["ml"]
+    assert listing.indexing_status == "embedding"
+    assert listing.indexing_error is None
     assert detail.extracted_text is not None
     assert len(detail.extracted_text) == EXTRACTED_TEXT_DETAIL_MAX
+    assert detail.indexing_status == "embedding"
+
+
+def test_to_response_legacy_null_status_stays_null():
+    now = datetime.now(timezone.utc)
+    file = SimpleNamespace(
+        id=uuid4(),
+        workspace_id=108,
+        created_by=111,
+        name="old.pdf",
+        storage_key="108/abc/old.pdf",
+        mime_type="application/pdf",
+        size_bytes=10,
+        is_private=False,
+        description=None,
+        created_at=now,
+        updated_at=now,
+        summary=None,
+        tags=[],
+        extracted_text=None,
+        indexing_status=None,
+        indexing_error=None,
+    )
+    storage = MagicMock()
+    storage.presigned_url.return_value = None
+    detail = _to_response(file, storage, include_extracted=True)
+    assert detail.indexing_status is None
+    assert detail.indexing_error is None
+    assert detail.extracted_text is None

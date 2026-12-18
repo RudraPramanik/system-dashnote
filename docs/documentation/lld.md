@@ -201,16 +201,20 @@ embed_note_task
 ```
 FileUploadedEvent → handle_file_uploaded
     ├─► get_storage().download(storage_key)
-    ├─► FileParsingEngine.extract_text (executor)
+    ├─► PDF: one-shot child process, page budget + kill deadline
+    │   other types: FileParsingEngine.extract_text (executor)
     ├─► persist files.extracted_text
-    └─► fan-out: index_file_chunks, generate_file_metadata
+    ├─► indexing_status: extracting → failed, or enqueue embed
+    └─► fan-out: index_file_chunks (max_tries 2), generate_file_metadata
 
 NoteCreatedEvent → handle_note_created
     └─► fan-out: generate_note_tags
 
 index_file_chunks
-    ├─► EmbeddingPipeline.process_note (file_id as source)
-    └─► FileVectorIndexer → files_chunks
+    ├─► truncate to FILE_INDEX_MAX_CHARS
+    ├─► EmbeddingPipeline.process_note (per-batch wall clock + cache flush)
+    ├─► FileVectorIndexer → files_chunks
+    └─► indexing_status ready, or failed on the last try
 
 generate_file_metadata / generate_note_tags
     └─► shared.llm.acompletion_structured(schema=...) → persist tags/summary

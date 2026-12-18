@@ -22,6 +22,7 @@ import notes.models  # noqa: F401
 import files.models  # noqa: F401
 from ai_memory.models import AIThread, AIMessage  # noqa: F401
 
+from arq import func
 from arq.connections import RedisSettings
 
 from config import get_settings
@@ -193,7 +194,7 @@ class WorkerSettings:
         handle_note_created,
         handle_note_updated,
         handle_file_deleted,
-        index_file_chunks,
+        func(index_file_chunks, max_tries=2),
         generate_file_metadata,
         generate_note_tags,
     ]

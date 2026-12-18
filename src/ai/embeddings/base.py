@@ -18,10 +18,18 @@ EmbeddingVector = list[float]  # type alias — a single embedding vector
 class EmbeddingProviderError(Exception):
     """Raised when an embedding provider call fails."""
 
-    def __init__(self, message: str, provider: str, retryable: bool = True):
+    def __init__(
+        self,
+        message: str,
+        provider: str,
+        retryable: bool = True,
+        *,
+        timed_out: bool = False,
+    ):
         super().__init__(message)
         self.provider = provider
         self.retryable = retryable
+        self.timed_out = timed_out
 
 
 class EmbeddedChunk(BaseModel):

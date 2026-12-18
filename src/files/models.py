@@ -40,6 +40,16 @@ class File(Base, WorkspaceTenantMixin, TimestampMixin):
         server_default=sa.text("'[]'::jsonb"),
         comment="AI-generated tags — populated by generate_file_metadata worker",
     )
+    indexing_status: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+        comment="pending|extracting|embedding|ready|failed; null means legacy row",
+    )
+    indexing_error: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        comment="Short reason code when indexing_status is failed",
+    )
 
     notes = relationship(
         "Note",

@@ -9,6 +9,7 @@ from core.database.associations import note_attachments
 from core.database.utils import tenant_filter
 from files.models import File
 from files.schemas import FileCreate, FileUpdate
+from shared.contracts.file_indexing import PENDING
 from notes.models import Note
 
 
@@ -70,6 +71,8 @@ async def create(
         is_private=data.is_private,
         description=data.description,
         storage_key=storage_key,
+        indexing_status=PENDING,
+        indexing_error=None,
     )
     session.add(row)
     await session.commit()

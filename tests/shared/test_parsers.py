@@ -61,3 +61,67 @@ def test_messy_empty_pdf_fixture_does_not_raise():
     # Degenerate PDF: empty string or short text — must not raise into the worker.
     result = FileParsingEngine.extract_text(raw, "application/pdf")
     assert isinstance(result, str)
+
+
+def test_extract_pdf_blank_page_maps_to_no_text():
+    import io
+
+    import pypdf
+
+    writer = pypdf.PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    assert FileParsingEngine.extract_pdf(buffer.getvalue(), max_pages=5).strip() == ""
+
+
+def test_extract_pdf_stops_at_page_budget(monkeypatch):
+    calls: list[int] = []
+
+    class _Page:
+        def __init__(self, number: int) -> None:
+            self.number = number
+
+        def extract_text(self) -> str:
+            calls.append(self.number)
+            return f"page-{self.number}"
+
+    class _Reader:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.pages = [_Page(1), _Page(2), _Page(3)]
+
+    import pypdf
+
+    monkeypatch.setattr(pypdf, "PdfReader", _Reader)
+    text = FileParsingEngine.extract_pdf(b"%PDF-test", max_pages=1)
+    assert calls == [1]
+    assert "page-1" in text
+    assert "page-2" not in text
+
+
+@pytest.mark.asyncio
+async def test_bounded_extract_kills_hung_worker_then_completes_next():
+    from shared.contracts.file_indexing import PARSE_TIMEOUT
+    from shared.utils.pdf_extract import (
+        block_for_test,
+        echo_utf8,
+        run_bounded_extract,
+    )
+
+    text, error = await run_bounded_extract(
+        b"stuck",
+        timeout_s=0.4,
+        max_pages=1,
+        worker=block_for_test,
+    )
+    assert text == ""
+    assert error == PARSE_TIMEOUT
+
+    text, error = await run_bounded_extract(
+        b"hello",
+        timeout_s=20,
+        max_pages=1,
+        worker=echo_utf8,
+    )
+    assert error is None
+    assert text == "hello"

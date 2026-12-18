@@ -80,29 +80,53 @@ class FileParsingEngine:
             return ""
 
     @classmethod
-    def _parse_pdf(cls, content_bytes: bytes) -> str:
-        """Extract text from PDF using pypdf."""
-        import pypdf
-        text_parts: list[str] = []
-        chars = 0
+    def extract_pdf(cls, content_bytes: bytes, *, max_pages: int) -> str:
+        """
+        Extract PDF text, stopping after max_pages.
 
+        Raises on parser failure. Returns "" when the file has no text layer.
+        Callers that need the historical swallow-and-return-empty behavior
+        should use extract_text().
+        """
+        if not content_bytes or max_pages < 1:
+            return ""
+        return cls._read_pdf(content_bytes, max_pages=max_pages)
+
+    @classmethod
+    def _parse_pdf(cls, content_bytes: bytes) -> str:
+        """Extract text from PDF using pypdf. Failures become an empty string."""
         try:
-            reader = pypdf.PdfReader(io.BytesIO(content_bytes))
-            for page_num, page in enumerate(reader.pages):
-                page_text = page.extract_text() or ""
-                if chars + len(page_text) > MAX_CHARS:
-                    remaining = MAX_CHARS - chars
-                    text_parts.append(page_text[:remaining])
-                    logger.warning(
-                        "PDF extraction truncated at MAX_CHARS",
-                        extra={"pages_processed": page_num, "max_chars": MAX_CHARS},
-                    )
-                    break
-                text_parts.append(page_text)
-                chars += len(page_text)
+            return cls._read_pdf(content_bytes, max_pages=None)
         except Exception as e:
             logger.error("PDF parse error", extra={"error": str(e)})
             return ""
+
+    @classmethod
+    def _read_pdf(cls, content_bytes: bytes, *, max_pages: int | None) -> str:
+        """Extract text from PDF using pypdf. Raises on parser failure."""
+        import pypdf
+
+        text_parts: list[str] = []
+        chars = 0
+        reader = pypdf.PdfReader(io.BytesIO(content_bytes))
+        for page_num, page in enumerate(reader.pages):
+            if max_pages is not None and page_num >= max_pages:
+                logger.warning(
+                    "PDF extraction stopped at page budget",
+                    extra={"max_pages": max_pages},
+                )
+                break
+            page_text = page.extract_text() or ""
+            if chars + len(page_text) > MAX_CHARS:
+                remaining = MAX_CHARS - chars
+                text_parts.append(page_text[:remaining])
+                logger.warning(
+                    "PDF extraction truncated at MAX_CHARS",
+                    extra={"pages_processed": page_num, "max_chars": MAX_CHARS},
+                )
+                break
+            text_parts.append(page_text)
+            chars += len(page_text)
 
         return "\n\n".join(text_parts)
 

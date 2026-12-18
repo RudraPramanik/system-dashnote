@@ -43,6 +43,8 @@ class FileResponse(BaseModel):
     summary: str | None = None
     tags: list[str] = Field(default_factory=list)
     extracted_text: str | None = None
+    indexing_status: str | None = None
+    indexing_error: str | None = None
 
     model_config = ConfigDict(from_attributes=True)
 

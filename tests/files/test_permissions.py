@@ -48,6 +48,14 @@ def test_member_cannot_modify_others(member_ctx, other_private):
     assert can_modify(other_private, member_ctx) is False
 
 
+def test_member_cannot_read_other_private_indexing_status(member_ctx, other_private):
+    other_private.indexing_status = "ready"
+    other_private.indexing_error = None
+    with pytest.raises(HTTPException) as exc_info:
+        assert_can_read(other_private, member_ctx)
+    assert exc_info.value.status_code == 403
+
+
 def test_assert_can_read_raises_403(member_ctx, other_private):
     with pytest.raises(HTTPException) as exc_info:
         assert_can_read(other_private, member_ctx)

@@ -16,5 +16,9 @@ Mermaid diagrams derived from [`docs/documentation/lld.md`](../documentation/lld
 | 10 | [Compose deployment](diagrams.md#10-docker-compose-deployment) | Deployment | §3.1, system.md |
 | 11 | [Automation fan-out](diagrams.md#11-automation-fan-out-slice-7) | Sequence | §4.11 |
 | 12 | [Shared LLM layer](diagrams.md#12-shared-llm-layer-slice-75) | Class | §4.18 |
+| 13 | [Harness control plane](diagrams.md#13-harness-control-plane-slice-9h) | Sequence | §4.19 |
+| 14 | [Harness degrade / denials](diagrams.md#14-harness-degrade-and-denials) | Flowchart | §4.19 |
 
 All diagrams: [`diagrams.md`](diagrams.md)
+
+Blueprint 9 operator index (not multi-agent Slice 9): [`docs/documentation/blueprint9.md`](../documentation/blueprint9.md).

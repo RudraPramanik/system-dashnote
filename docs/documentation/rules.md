@@ -67,4 +67,20 @@ MODULE PATHS:
              from ai.workflows.pipeline import EmbeddingPipeline
   NEVER as:  from src.config import ...
 
+HARNESS LAW (Slice 9H — not multi-agent Slice 9):
+  Chat and agent generation share one control plane under ai/harness/.
+  Routes stay thin HTTP/SSE adapters — do not copy AI budget checks into both route files.
+  Do NOT add a second agent framework or replace /ai/chat* with /ai/agent*.
+
+TENANT / TOOL FAIL-CLOSED:
+  workspace_id, user_id, role for tools come from HarnessContext (JWT bind).
+  Model tool arguments MUST NOT override tenant identity.
+  Missing HarnessContext or forbidden role → typed deny; never guess a workspace.
+  Mutation tools still HITL-interrupt before commit; checkpointer-down → no commit.
+
+AI BUDGET FAIL-OPEN (Redis only):
+  AI request-budget checks fail CLOSED when the counter is over the limit (429 / SSE budget_exceeded).
+  They fail OPEN only when Redis errors on the budget probe (log warning, allow).
+  /health and /health/ai MUST NOT depend on AI budget keys.
+
 Acknowledge these laws before writing any code.

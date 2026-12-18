@@ -57,6 +57,8 @@ class ContextBuilder:
         question: str,
         history_messages: list[dict],
         retrieved_chunks: list[dict],
+        system_instruction: str | None = None,
+        number_references: bool = False,
     ) -> BuiltContext:
         """
         Build the full messages array for a RAG conversation turn.
@@ -111,11 +113,20 @@ class ContextBuilder:
             context_chars += chunk_chars
 
         # Step 3: build user message (context + question merged)
-        user_content = build_rag_user_message(question, fitted_chunks)
+        user_content = build_rag_user_message(
+            question,
+            fitted_chunks,
+            numbered=number_references,
+        )
 
         # Step 4: assemble final messages array
         messages: list[dict] = [
-            {"role": "system", "content": RAG_SYSTEM_INSTRUCTION},
+            {
+                "role": "system",
+                "content": system_instruction
+                if system_instruction is not None
+                else RAG_SYSTEM_INSTRUCTION,
+            },
             *fitted_history,
             {"role": "user", "content": user_content},
         ]

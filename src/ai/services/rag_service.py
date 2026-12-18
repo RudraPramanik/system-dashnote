@@ -36,7 +36,13 @@ from pydantic import BaseModel, ConfigDict
 
 from config import get_settings
 from ai.retrieval.wrapper import WorkspaceVectorSearch, SearchResult, get_workspace_vector_search
-from ai.prompts.rag import RAGAnswer
+from ai.prompts.rag import (
+    RAGAnswer,
+    RAG_STREAM_INSTRUCTION,
+    CitationStreamFilter,
+    reference_section,
+    scrub_internal_citations,
+)
 from observability.metrics import inc_empty_retrieval
 from observability.tracing import (
     current_trace_id,
@@ -422,6 +428,16 @@ class RagService:
             )
             rag_answer = RAGAnswer(answer=raw_content, cited_chunk_ids=[])
 
+        clean_answer = scrub_internal_citations(
+            rag_answer.answer,
+            final=True,
+            chunks=built.context_chunks,
+        )
+        section = reference_section(clean_answer, built.context_chunks)
+        if section:
+            clean_answer = f"{clean_answer}{section}"
+        rag_answer = rag_answer.model_copy(update={"answer": clean_answer})
+
         # ── Step 5: ground citations against retrieved set ──────────────────
         # CRITICAL: never trust chunk IDs from the LLM directly.
         # Map LLM-cited IDs back against what was actually retrieved.
@@ -597,6 +613,8 @@ class RagService:
                     question=question,
                     history_messages=history_messages,
                     retrieved_chunks=context_chunks,
+                    system_instruction=RAG_STREAM_INSTRUCTION,
+                    number_references=True,
                 )
                 span.update(
                     output={
@@ -628,14 +646,22 @@ class RagService:
                     raise
 
                 streamed_answer_parts: list[str] = []
+                citation_filter = CitationStreamFilter(built.context_chunks)
                 last_chunk: object | None = None
                 async for chunk in response:
                     last_chunk = chunk
                     delta = chunk.choices[0].delta.content
                     if delta:
                         span.mark_first_token()
-                        streamed_answer_parts.append(delta)
-                        yield StreamToken(content=delta)
+                        visible = citation_filter.push(delta)
+                        if visible:
+                            streamed_answer_parts.append(visible)
+                            yield StreamToken(content=visible)
+
+                tail = citation_filter.flush()
+                if tail:
+                    streamed_answer_parts.append(tail)
+                    yield StreamToken(content=tail)
 
                 usage_out = _litellm_usage_output(last_chunk) if last_chunk else None
                 if usage_out:
@@ -645,7 +671,7 @@ class RagService:
 
             # ── Step 6: ground citations and yield metadata ──────────────────
             citations: list[Citation] = [
-                _citation_from_chunk(c) for c in built.context_chunks[:5]
+                _citation_from_chunk(c) for c in built.context_chunks
             ]
 
             if db is not None and resolved_thread_id and full_answer:

@@ -7,5 +7,5 @@
 ## 2. Verify and unblock merge
 
 - [x] 2.1 Run `python -m pytest tests/observability/test_compat_gate.py -q` locally and confirm green with the existing `ci.yml` header comment intact
-- [ ] 2.2 Push the fix onto the `production` PR head for #35 (or update the open PR) and confirm GitHub Actions `test` then `build` succeed
-- [ ] 2.3 Merge PR #35 (`production` → `stage`) once checks are green
+- [x] 2.2 Push the fix onto the `production` PR head for #35 (or update the open PR) and confirm GitHub Actions `test` then `build` succeed
+- [x] 2.3 Merge PR #35 (`production` → `stage`) once checks are green

@@ -194,3 +194,24 @@ async def test_span_ends_when_output_update_fails() -> None:
 
     retrieval_obs = next(c for c in fake.roots[0].children if c.name == "retrieval")
     assert retrieval_obs.ended is True
+
+
+@pytest.mark.asyncio
+async def test_reset_from_foreign_context_does_not_raise_and_root_ends() -> None:
+    import asyncio
+
+    fake = _FakeClient()
+    with patch("observability.tracing.get_langfuse_client", return_value=fake):
+        trace_cm = start_trace("rag.answer", {"workspace_id": "1"})
+        # Enter in one task and exit in another: different Contexts.
+        trace = await asyncio.create_task(trace_cm.__aenter__())
+        gen_cm = rag_span(trace, "llm_generation", {"model": "m"})
+        await asyncio.create_task(gen_cm.__aenter__())
+        await asyncio.create_task(gen_cm.__aexit__(None, None, None))
+        await asyncio.create_task(trace_cm.__aexit__(None, None, None))
+
+    root = fake.roots[0]
+    assert root.ended is True
+    assert fake.flushed >= 1
+    gen = next(c for c in root.children if c.name == "llm_generation")
+    assert gen.ended is True

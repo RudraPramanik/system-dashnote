@@ -249,7 +249,8 @@ sequenceDiagram
 
     C->>RT: POST /ai/chat message thread_id
     RT->>CTX: JWT
-    RT->>RT: freeze workspace_id user_id role
+    RT->>RT: harness control plane bind + AI budget gate
+    Note over RT: deny → 429 budget_exceeded or 503 provider down
     RT->>RS: answer question thread_id db
 
     opt thread_id set
@@ -291,7 +292,7 @@ sequenceDiagram
     participant LLM as acompletion_with_fallback stream
 
     C->>RT: POST /ai/chat/stream
-    RT->>RT: freeze ctx before generate
+    RT->>RT: harness control plane before generate
     RT->>RS: stream_answer frozen strings
 
     RS->>RS: retrieve dual collections + ContextBuilder same as answer
@@ -412,7 +413,8 @@ sequenceDiagram
     participant CP as AsyncPostgresSaver
 
     C->>RT: POST /ai/agent or /ai/agent/stream
-    RT->>RT: freeze ctx db_session_var.set
+    RT->>RT: harness control plane bind + budget gate
+    RT->>RT: db_session_var.set
     RT->>G: ainvoke or astream state config thread_id
     G->>CP: load checkpoint optional
 
@@ -421,6 +423,7 @@ sequenceDiagram
         alt tool_calls
             M-->>G: assistant message + tools
             G->>TN: execute_tools
+            Note over TN: tenant from HarnessContext only
             alt search_notes summarize_workspace
                 TN->>RS: answer workspace_id user_id role
                 TN-->>G: tool messages
@@ -632,4 +635,66 @@ classDiagram
     note for acompletion_structured "Used by worker automation + governance"
     note for acompletion_with_fallback "Primary path for RAG agent titles integrations"
     note for acompletion_with_retry "Internal helper under fallback not the live entry"
+```
+
+---
+
+## 13. Harness control plane (Slice 9H)
+
+JWT → trusted context → AI budget gate → chat `RagService` or agent graph/tools. See [lld.md §4.19](../documentation/lld.md#419-ai-harness-hardening-slice-9h). **Not** multi-agent Slice 9.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant RT as ai_routes chat or agent
+    participant HP as ai/harness control_plane
+    participant HC as HarnessContext
+    participant RS as RagService
+    participant G as workspace_assistant
+    participant T as note tools
+
+    C->>RT: POST /ai/chat* or /ai/agent*
+    RT->>HP: bind trusted context + budget check
+    HP->>HC: workspace user role from JWT
+    alt over AI budget
+        HP-->>RT: deny budget_exceeded
+        RT-->>C: 429 or SSE budget_exceeded
+    else allowed
+        alt chat path
+            RT->>RS: answer or stream_answer
+            RS-->>RT: citations grounded
+            RT-->>C: ChatResponse or SSE
+        else agent path
+            RT->>G: ainvoke or astream
+            G->>T: tools overwrite tenant from HarnessContext
+            T-->>G: tool results or HITL interrupt
+            G-->>RT: AgentResponse or approval_required
+            RT-->>C: JSON or SSE
+        end
+    end
+```
+
+---
+
+## 14. Harness degrade and denials
+
+Budget, provider unavailable, and checkpointer-down mutation fail-closed. Soft `/health/ai` may report checkpointer; it never fails hard `/health`.
+
+```mermaid
+flowchart TD
+    Req[AI chat or agent request] --> Gate{Harness gate}
+    Gate -->|budget over ceiling| B429[429 or SSE budget_exceeded<br/>no model call]
+    Gate -->|Redis budget error| Open[Fail open log warn allow]
+    Open --> Run[Run chat or agent]
+    Gate -->|allowed| Run
+    Run --> Providers{LLM candidates}
+    Providers -->|429 or 5xx repeat| Cool[Provider cooldown then fallbacks]
+    Cool --> Providers
+    Providers -->|all exhausted| S503[503 or SSE unavailable]
+    Providers -->|success| Ok[Answer or agent turn]
+    Run --> Mut{Mutation tool create or update}
+    Mut -->|checkpointer down| FailClosed[No commit fail closed]
+    Mut -->|checkpointer up| HITL[HITL interrupt then resume or reject]
+    Mut -->|search tool| Search[Search may continue]
 ```

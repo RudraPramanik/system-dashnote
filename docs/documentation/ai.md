@@ -2,7 +2,7 @@
 
 Multi-tenant note **and file** embeddings: chunk → Redis cache → LiteLLM → **Qdrant** (`notes_chunks` + `files_chunks`, dim **3072**). API enqueues ARQ jobs; worker indexes vectors. Fast RAG and the agent search **both** collections via `WorkspaceVectorSearch`.
 
-**Related:** platform [system.md](./system.md) · import laws [rules.md](./rules.md) · validation [observe.md](./observe.md) · runbook [observability.md](../observability.md) · soft AI probe `GET /health/ai` · **interview evidence** [interview-evidence-guide.md](./interview-evidence-guide.md)
+**Related:** platform [system.md](./system.md) · import laws [rules.md](./rules.md) · LLD harness [lld.md](./lld.md) §4.19 · operator path [blueprint9.md](./blueprint9.md) · validation [observe.md](./observe.md) · runbook [observability.md](../observability.md) · soft AI probe `GET /health/ai` · **interview evidence** [interview-evidence-guide.md](./interview-evidence-guide.md)
 
 ### Architecture laws (enforce in all AI code)
 
@@ -15,6 +15,9 @@ Multi-tenant note **and file** embeddings: chunk → Redis cache → LiteLLM →
 | Qdrant search | **`WorkspaceVectorSearch`** in `ai/retrieval/wrapper.py` only — queries `notes_chunks` **and** `files_chunks` (merge by score); never `AsyncQdrantClient` in routers |
 | Qdrant writes | `WorkspaceVectorIndex` + `NoteVectorIndexer` (notes); `WorkspaceFileVectorIndex` + `FileVectorIndexer` (files) — worker/indexer path only |
 | RBAC filter | `build_rbac_filter()` in `ai/retrieval/filters.py` — mirrors `notes/permissions.py` exactly |
+| Harness | Chat/agent generation go through **`ai/harness/`** (trusted context, AI budget, typed denials) — routes stay thin |
+| Trusted context | **`HarnessContext`** binds `workspace_id` / `user_id` / `role` from JWT; model tool args MUST NOT override tenant; missing context → deny |
+| AI budgets | Over ceiling → **429** or SSE `budget_exceeded` and **no** model call; Redis budget probe errors → fail open (log + allow); not part of hard `/health` |
 | Routers | Test: **`GET /ai/test-search`**; chat: **`POST /ai/chat`**, **`POST /ai/chat/stream`**; agent: **`POST /ai/agent`**, **`POST /ai/agent/stream`**, **`POST /ai/agent/resume`**, **`POST /ai/agent/reject`**; feedback: **`POST /ai/feedback`** (JWT `wid` only; turns complete without it) |
 | Services | **`RagService.answer()`** / **`stream_answer()`** — plain `workspace_id` / `user_id` / `role` strings only |
 | Streaming | SSE citations in final `metadata` event only — never parsed from token stream; quiet streams emit SSE comment heartbeats (`ai_routes/sse_heartbeat.py`); optional `title` on chat `metadata` / agent `done` |
@@ -26,6 +29,7 @@ Multi-tenant note **and file** embeddings: chunk → Redis cache → LiteLLM →
 | Checkpointer | **`init_checkpointer()`** / **`get_graph_checkpointer()`** — psycopg3, separate from SQLAlchemy pool |
 | LLM tracing | **`observability.tracing`** only — **no** Langfuse SDK in `src/ai/*` |
 | Coexistence | **`/ai/chat*`** = fast RAG; **`/ai/agent*`** = LangGraph tool loop — never replace chat routes |
+| Grade proof | Fixture themes in `tests/ai/test_harness_fixture_themes.py` prove B+/B+/A- claims without a live model key — see [blueprint9.md](./blueprint9.md) |
 | Infra | Append-only to `settings`, `.env`, `docker-compose.yml`, `requirements*.txt` |
 
 ### Key settings
@@ -271,7 +275,7 @@ Auth: Bearer JWT → `RequestContext`. **503** when `ai_enabled` or `qdrant_enab
 
 **Service imports:** `litellm`, `pydantic`, `config`, `ai.retrieval.*`, `ai.prompts.*`, `observability.tracing`, stdlib — no FastAPI, SQLAlchemy, `RequestContext`, or Langfuse SDK.
 
-**Route pattern:** JWT → freeze `workspace_id`, `user_id`, `role` to plain strings **before** calling `RagService`.
+**Route pattern:** JWT → harness control plane (trusted context + AI budget) → freeze plain strings → `RagService`.
 
 | Route | Body | Response |
 |-------|------|----------|
@@ -319,8 +323,22 @@ Adds **`POST /ai/agent`**, **`POST /ai/agent/stream`**, **`POST /ai/agent/resume
 | `ai/tools/note_tools.py` | Four `StructuredTool`s; `db_session_var` for mutations; HITL before create/update side effects |
 | `ai/workflows/state.py` | `AgentState` — messages, tenant fields, `steps_taken`, `thread_id` |
 | `ai/workflows/workspace_assistant.py` | Graph: `START → agent → tools → agent → END`; lazy compile |
-| `ai_routes/agent.py` | Agent HTTP endpoints |
+| `ai_routes/agent.py` | Agent HTTP endpoints (thin; harness binds context/budget) |
 | `ai_routes/sse_heartbeat.py` | SSE comment keepalives for quiet streams |
+
+## Slice 9H — harness hardening (not multi-agent Slice 9)
+
+Operator path: [blueprint9.md](./blueprint9.md). Runtime package: **`ai/harness/`**.
+
+| Path | Role |
+|------|------|
+| `ai/harness/context.py` | `HarnessContext`, contextvar bind/reset |
+| `ai/harness/budget.py` / `budget_check.py` | Per-user / per-workspace AI request ceilings |
+| `ai/harness/control_plane.py` | Shared entry for chat + agent: trusted bind + budget + denial mapping |
+| `ai/harness/errors.py` | Typed harness denials |
+| `tests/ai/test_harness_fixture_themes.py` | Four grade-proof themes (invented workspace, forbidden role, poisoned retrieval, budget) — no live LLM key |
+
+Chat and agent still coexist. GraphRAG / multi-agent supervisor are **not** required by this path.
 
 **Tool chain** (never shortcut to repository):
 
@@ -357,10 +375,12 @@ RAG instrumentation via `observability.tracing` (`rag_trace` → spans `retrieva
 | Doc | Content |
 |-----|---------|
 | [system.md](./system.md) | Routers, tenancy, Compose, rate limits, `/health` vs `/health/ai` |
-| [rules.md](./rules.md) | Import direction, Slice 6 modification laws |
-| [lld.md](./lld.md) | §4.12–4.18 (flows, retrieval, RAG, agent, automation, shared LLM) |
+| [rules.md](./rules.md) | Import direction, Slice 6 + 9H harness modification laws |
+| [lld.md](./lld.md) | §4.12–4.19 (flows, retrieval, RAG, agent, automation, shared LLM, harness) |
 | [observe.md](./observe.md) | Validation commands, observability steps |
 | [interview-evidence-guide.md](./interview-evidence-guide.md) | How to visualize cost/evals/messy-data/Eval Paradox for interviews |
 | [frontendguide.md](./frontendguide.md) | Client SSE + HITL Approve/Reject |
+| [blueprint9.md](./blueprint9.md) | Harness hardening operator path (9H — not multi-agent Slice 9) |
 | [blueprint/](./blueprint/) | Per-slice build history and sign-off gates |
 | [blueprint/slice7-llm-hardening.md](./blueprint/slice7-llm-hardening.md) | Slice 7.5 recovery blueprint and gate criteria |
+| [../uml/README.md](../uml/README.md) | Mermaid diagrams including harness control plane |

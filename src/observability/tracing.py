@@ -195,6 +195,14 @@ def clear_thread_traces() -> None:
     _thread_traces.clear()
 
 
+def _reset_var(var: contextvars.ContextVar[Any], token: contextvars.Token[Any]) -> None:
+    """Restore a ContextVar; never raises (e.g. token from a different Context)."""
+    try:
+        var.reset(token)
+    except ValueError:
+        logger.debug("tracing context reset skipped (different context)", exc_info=True)
+
+
 def _maybe_remember(metadata: dict, handle: Any) -> None:
     if _is_noop_parent(handle):
         return
@@ -260,7 +268,7 @@ async def start_trace(name: str, metadata: dict) -> AsyncIterator[_TraceLike]:
     try:
         yield handle
     finally:
-        _current_parent.reset(token)
+        _reset_var(_current_parent, token)
         _maybe_remember(metadata, handle)
         try:
             if trace_obs is not None:
@@ -324,7 +332,7 @@ async def rag_span(
             except Exception:
                 logger.debug("rag_span end failed", exc_info=True)
         if gen_token is not None:
-            _active_generation.reset(gen_token)
+            _reset_var(_active_generation, gen_token)
 
 
 span = rag_span

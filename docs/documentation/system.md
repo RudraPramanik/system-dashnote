@@ -54,7 +54,7 @@ Registers routers and global dependencies:
 
 | Router | Prefix | Notes |
 |--------|--------|-------|
-| `core.health` | `/health`, `/health/ai` | Hard: DB + Redis; soft AI: Qdrant + LLM |
+| `core.health` | `/health`, `/health/ai` | Hard: DB + Redis; soft AI: Qdrant + LLM + checkpointer |
 | `auth/router.py` | `/auth` | Register, login, refresh, logout |
 | `files/router.py` | `/files` | Upload, download, metadata; emits `FileUploadedEvent` → worker extracts `extracted_text` |
 | `notebooks/router.py` | `/notebooks` | |
@@ -87,9 +87,9 @@ Registers routers and global dependencies:
 | Route | Gate | Status labels | Probes |
 |-------|------|---------------|--------|
 | `GET /health` | **Hard** (deploy/smoke) | `ok` / `unavailable` (**503**) | Postgres `SELECT 1` + Redis `PING` when configured |
-| `GET /health/ai` | **Soft** (never hard gate) | `ok` / `degraded` | Qdrant (when enabled) + LLM candidate resolve |
+| `GET /health/ai` | **Soft** (never hard gate) | `ok` / `degraded` | Qdrant (when enabled) + LLM candidate resolve + LangGraph **checkpointer** reachability |
 
-Returns `timestamp`, `latency_ms`, `dependencies`. Qdrant/LLM never fail hard `/health`.
+Returns `timestamp`, `latency_ms`, `dependencies`. Qdrant, LLM, and checkpointer never fail hard `/health`. AI request-budget Redis keys are **not** part of either health probe. Operator harness index: [blueprint9.md](./blueprint9.md).
 
 ### Rate limiting (Nginx + FastAPI)
 
@@ -151,9 +151,11 @@ Bytes in object storage; metadata in PostgreSQL (`files` table: `storage_key`, `
 
 ### AI features
 
-All AI module layout, RBAC filters, HTTP contracts, and agent laws: **[ai.md](./ai.md)**. Import/modification laws: **[rules.md](./rules.md)**.
+All AI module layout, RBAC filters, HTTP contracts, and agent laws: **[ai.md](./ai.md)**. Import/modification laws: **[rules.md](./rules.md)**. Low-level harness design: **[lld.md](./lld.md)** §4.19. Operator path: **[blueprint9.md](./blueprint9.md)** (9H is harness hardening — **not** multi-agent Slice 9).
 
 Surface summary: embeddings → Qdrant (`notes_chunks`, `files_chunks`); file upload → text extraction → `extracted_text` (7.2) → fan-out indexing + metadata (7.3); note create → auto-tagging (7.3); destructive AI automation gated by `AutomationDecisionEngine` (7.4); shared LLM retry/structured/fallback layer (7.5+); RAG at `/ai/chat*`; threads at `/ai/threads*`; LangGraph agent at `/ai/agent*` with HITL resume/reject; optional `POST /ai/feedback` (JWT `wid` only). Fast RAG and agent paths coexist. Soft readiness: `GET /health/ai`.
+
+**Blueprint 9 harness (implemented):** Chat and agent generation share one control plane (`ai/harness/`) for trusted tenant context (`HarnessContext` from JWT — model tool args cannot override `workspace_id` / `user_id` / `role`), AI request-budget checks, and typed denial mapping. Routes stay thin HTTP/SSE adapters; `RagService` and the LangGraph workspace assistant remain the implementations. Known denials: over-budget → **429** or SSE `budget_exceeded`; forbidden / missing trusted context → **403** (or typed tool `forbidden`); provider exhaustion after fallbacks → **503** or SSE unavailable. AI budgets are **not** part of hard `GET /health`. `/ai/chat*` and `/ai/agent*` both remain; HITL resume/reject stay on the agent surface.
 
 **Conversation auto-titles:** After the first successful chat or agent turn, threads get a one-shot title (`ai/memory/titles.py` — deterministic truncate + optional LLM polish). No historical backfill. Streaming clients may receive a `title` field on chat SSE `metadata` and agent `done` / `approval_required` events. Manual rename: `PATCH /ai/threads/{thread_id}`. Details: [ai.md](./ai.md). Smoke: [smoke-conversation-titles.md](./smoke-conversation-titles.md).
 
@@ -255,7 +257,7 @@ Prefer **`http://127.0.0.1/`** locally for the full Nginx proxy path. Prefer **`
 | Tier | Services | Deploy gate |
 |------|----------|-------------|
 | **Hard** | Postgres (Supabase), Redis (`REDIS_URL` cache + `ARQ_REDIS_URL` queue) | `/health` must return 200 |
-| **Soft** | Qdrant Cloud, LLM providers (LiteLLM → NIM / Gemini) | App boots; AI/automation degrades; probe via `/health/ai` |
+| **Soft** | Qdrant Cloud, LLM providers (LiteLLM → NIM / Gemini), LangGraph checkpointer | App boots; AI/automation degrades; probe via `/health/ai` (never hard gate) |
 | **Optional** | Langfuse, LangSmith, Grafana Cloud remote_write | Never block startup or CD |
 
 | Concern | Production choice |

@@ -10,9 +10,9 @@
 
 Implementation-level design for the backend in this repository, aligned with code that exists today.
 
-**In scope:** Auth/JWT context · multi-tenant repositories · RBAC · storage backends · modules `auth`, `workspaces`, `membership`, `notes`, `notebooks`, `files`, `integrations`, `pages` (ORM only) · AI slices 1–7.5 + HITL · observability (`observability/*`, Prometheus; Grafana Cloud / optional local Grafana files)
+**In scope:** Auth/JWT context · multi-tenant repositories · RBAC · storage backends · modules `auth`, `workspaces`, `membership`, `notes`, `notebooks`, `files`, `integrations`, `pages` (ORM only) · AI slices 1–7.5 + HITL · Slice **9H** harness hardening (`ai/harness/*`) · observability (`observability/*`, Prometheus; Grafana Cloud / optional local Grafana files)
 
-**Out of scope:** Frontend · cloud provisioning beyond Compose/nginx/monitoring · Loki/Tempo/Jaeger/OTel Collector · non-implemented runtime components
+**Out of scope:** Frontend · cloud provisioning beyond Compose/nginx/monitoring · Loki/Tempo/Jaeger/OTel Collector · multi-agent supervisor productization (Slice 9) · GraphRAG / Neo4j (Slice 8) as a default path
 
 ---
 
@@ -41,7 +41,7 @@ LLD-relevant wiring:
 - **Lifespan:** `setup_logging()` → `configure_litellm_env` / `resolve_llm_model` (non-fatal) → ARQ pool → Qdrant bootstrap (non-fatal) → LangGraph checkpointer (non-fatal)
 - **Routers:** includes `integrations` (`/integrations`), HITL agent resume/reject, and `POST /ai/feedback` (JWT `wid` only) — see system.md table
 - **Metrics:** `Instrumentator` → `GET /metrics` (`dashnote_api_*` plus `dashnote_ai_*` quality counters; not a production SLO)
-- **Health:** hard `GET /health`; soft `GET /health/ai`
+- **Health:** hard `GET /health` (Postgres + Redis); soft `GET /health/ai` (Qdrant + LLM + checkpointer — never a deploy gate; AI budgets not probed)
 
 ### 3.2 Protected request flow (sequence diagram source)
 
@@ -247,7 +247,10 @@ GET /ai/test-search?q=...
 
 ```
 POST /ai/chat  { message, thread_id? }
-    ├─► freeze workspace_id, user_id, role (plain str)
+    ├─► JWT → RequestContext
+    ├─► harness control plane (ai/harness/)
+    │       ├─► bind HarnessContext (workspace, user, role, trace, budget)
+    │       └─► AI request-budget gate → deny: 429 / budget_exceeded (no model call)
     ├─► RagService.answer(...)
     │       ├─► WorkspaceVectorSearch.search  # notes_chunks + files_chunks
     │       ├─► ContextBuilder (when thread_id + db)
@@ -255,14 +258,14 @@ POST /ai/chat  { message, thread_id? }
     │       ├─► acompletion_with_fallback(response_format=RAGAnswer)
     │       ├─► ground cited_chunk_ids against retrieved set
     │       └─► ThreadService.persist_turn + optional one-shot title (when db)
-    └─► ChatResponse
+    └─► ChatResponse  (provider exhaustion → 503 / SSE unavailable)
 ```
 
 **SSE path**
 
 ```
 POST /ai/chat/stream
-    ├─► freeze ctx BEFORE generate()
+    ├─► harness control plane (budget + trusted context) BEFORE generate()
     ├─► async for event in stream_answer():
     │       token → metadata (citations from top chunks, not token parse)
     │       comment heartbeats may keep Nginx from closing quiet streams
@@ -273,7 +276,7 @@ POST /ai/chat/stream
 |------------|---------|
 | `token` | `content` |
 | `metadata` | `citations`, `chunks_*`, `latency_ms`, `thread_id`, `title?` |
-| `error` | `message` (generic) |
+| `error` | `message` (generic); budget denials use `code` `budget_exceeded` when applicable |
 
 Headers: `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
 
@@ -314,11 +317,16 @@ create_note / update_note            → NoteService.*(db from db_session_var)
 
 ```
 POST /ai/agent { message, thread_id? }
-    ├─► freeze ctx, resolve thread, db_session_var.set(db)
+    ├─► JWT → RequestContext
+    ├─► harness control plane (ai/harness/)
+    │       ├─► bind HarnessContext + budget_redis_var (reject skips AI budget spend)
+    │       └─► AI request-budget gate → deny: 429 / budget_exceeded
+    ├─► resolve thread, db_session_var.set(db)
     ├─► get_workspace_assistant().ainvoke(state, config={thread_id})
     │       └─► call_model → shared.llm.acompletion_with_fallback(tools=...)
+    ├─► tools read tenant only from HarnessContext (model args cannot retarget workspace)
     ├─► mutation tools → interrupt → approval_required
-    │       ├─► POST /ai/agent/resume → NoteService create/update
+    │       ├─► POST /ai/agent/resume → NoteService create/update (checkpointer required)
     │       └─► POST /ai/agent/reject → end turn without mutation
     ├─► candidates exhausted / wall-clock → 503
     └─► AgentResponse(answer, thread_id, steps_taken, tool_calls_made, title?)
@@ -326,7 +334,7 @@ POST /ai/agent { message, thread_id? }
 
 Graph: `START → agent → tools → agent → END` (HITL interrupt on create/update) · LiteLLM `tools=` (OpenAI function defs) · `AGENT_MAX_ITERATIONS` guard · lazy compile with optional checkpointer.
 
-**Coexistence:** `/ai/chat*` unchanged (fast RAG) · `/ai/agent*` additive (incl. HITL resume/reject). See [rules.md](./rules.md) for modification laws.
+**Coexistence:** `/ai/chat*` unchanged (fast RAG) · `/ai/agent*` additive (incl. HITL resume/reject). Both surfaces share the harness control plane. See [rules.md](./rules.md) and §4.19.
 
 ### 4.16 Observability
 
@@ -407,6 +415,39 @@ acompletion_with_retry(**kwargs)
 
 **Coexistence:** embedding retry remains in `ai/embeddings/litellm_provider.py` (`EMBEDDING_MAX_RETRIES`); completion transient retries use `LLM_MAX_RETRIES` inside the fallback candidate walk.
 
+### 4.19 AI harness hardening (Slice 9H)
+
+**Not Slice 9** (multi-agent supervisor) and **not Slice 8** (GraphRAG / Neo4j). 9H hardens the existing workspace assistant. Operator index: [blueprint9.md](./blueprint9.md) · phase order: [blueprint/slice9_H.md](./blueprint/slice9_H.md).
+
+```
+JWT RequestContext
+    │
+    ▼
+HarnessContext  (workspace_id, user_id, role, trace, budget)
+    │
+    ├── policy / AI request-budget gate   (Redis; fail open on Redis errors)
+    ▼
+model call  (chat RagService OR agent graph; shared.llm fallback + cooldown)
+    │
+    ▼
+tool wrapper  ── overwrite tenant from HarnessContext
+    │
+    ▼
+NoteService / RagService
+```
+
+| Concern | Behavior |
+|---------|----------|
+| Trusted bind | Tenant fields from `HarnessContext` only; missing context → deny tool |
+| Tool ACL | Same note permission roles as HTTP; typed `forbidden` / envelopes |
+| Injection hygiene | Retrieved note/file text and tool outputs are delimited data, not instructions |
+| AI budgets | Over ceiling → 429 or SSE `budget_exceeded`, no model call; Redis errors → fail open (log + allow) |
+| Degrade | Provider cooldown then `LLM_MODEL` / `LLM_MODEL_FALLBACKS`; all down → 503 / unavailable; checkpointer down → mutations do not commit (search may continue) |
+| Control plane | `ai/harness/control_plane.py` (+ context, budget, errors) — thin routes |
+| Fixture proof | Four themes in `tests/ai/test_harness_fixture_themes.py` (no live LLM key) |
+
+Diagrams: [Harness control plane](../../docs/uml/diagrams.md#13-harness-control-plane-slice-9h) · [Degrade / denials](../../docs/uml/diagrams.md#14-harness-degrade-and-denials).
+
 ---
 
 ## 5) Data model
@@ -433,7 +474,8 @@ acompletion_with_retry(**kwargs)
 | Storage | `core/storage/*` | Backend abstraction, upload validation |
 | Domain | `auth`, `notes`, `files`, … | Business rules + HTTP adapters |
 | AI core | `ai/embeddings/*`, `ai/retrieval/*`, `ai/services/rag_service.py` | Embeddings, search, RAG (no HTTP) |
-| AI routes | `ai_gateway/search.py`, `ai_routes/*` | HTTP adapters; freeze ctx |
+| AI harness | `ai/harness/*` | Trusted context, AI budgets, control plane, typed denials |
+| AI routes | `ai_gateway/search.py`, `ai_routes/*` | Thin HTTP/SSE adapters over harness + services |
 | AI memory | `ai_memory/*`, `ai/memory/*` | Threads ORM + services |
 | AI agent | `ai/workflows/*`, `ai/tools/*`, `ai/memory/checkpointer.py` | LangGraph + tools |
 | Shared LLM | `shared/llm/*` | Fallback + retry policy, structured completion, JSON salvage |
@@ -450,9 +492,9 @@ acompletion_with_retry(**kwargs)
 | 401 | Auth failure |
 | 403 | Permission denied |
 | 404 | Entity not found (includes cross-workspace thread) |
-| 429 | Rate limit (`Retry-After`) |
-| 500 | Unhandled (global handler; generic body) |
-| 503 | Health probe failure; AI disabled (`ai_enabled` / `qdrant_enabled`); agent/RAG LLM candidates exhausted (`RateLimitError` / `ServiceUnavailableError` / wall-clock) |
+| 429 | Global/auth rate limit (`Retry-After`); AI request budget exceeded (`budget_exceeded` / SSE twin) |
+| 500 | Unhandled (global handler; generic body) — known harness denials MUST NOT collapse into bare 500 |
+| 503 | Health probe failure; AI disabled (`ai_enabled` / `qdrant_enabled`); agent/RAG LLM candidates exhausted (`RateLimitError` / `ServiceUnavailableError` / wall-clock / cooldown) |
 
 ---
 
@@ -469,6 +511,8 @@ acompletion_with_retry(**kwargs)
 | Shared LLM structured | `tests/shared/test_llm_structured.py` |
 | Automation LLM tasks | `tests/worker/test_automation_llm_tasks.py` |
 | Agent LLM retry mapping | `tests/ai/test_agent_retry.py` |
+| Harness control plane / degrade / budget | `tests/ai/test_harness_control_plane.py`, `test_harness_degrade.py`, `test_harness_budget_refusal.py` |
+| Harness fixture themes (9H.6 grade proof) | `tests/ai/test_harness_fixture_themes.py` |
 
 **Rule for new modules:** tenant-scope tests + RBAC tests + happy-path CRUD; mock `StorageBackend` for file IO.
 
@@ -504,6 +548,7 @@ Mermaid diagrams (sequence, component, class, state, deployment) live in **`docs
 | §4.15 | [LangGraph agent loop](../../docs/uml/diagrams.md#9-langgraph-agent-loop) |
 | §4.11 | [Automation fan-out](../../docs/uml/diagrams.md#11-automation-fan-out-slice-7) |
 | §4.18 | [Shared LLM layer](../../docs/uml/diagrams.md#12-shared-llm-layer-slice-75) |
+| §4.19 | [Harness control plane](../../docs/uml/diagrams.md#13-harness-control-plane-slice-9h) · [Degrade / denials](../../docs/uml/diagrams.md#14-harness-degrade-and-denials) |
 | §3.1 / Compose | [Docker deployment](../../docs/uml/diagrams.md#10-docker-compose-deployment) |
 
 Index: [`docs/uml/README.md`](../../docs/uml/README.md)

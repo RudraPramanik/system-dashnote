@@ -228,6 +228,34 @@ async def test_r2_delete_calls_delete_object(monkeypatch):
     mock_client.delete_object.assert_awaited_once()
 
 
+def test_r2_presigned_url_uses_sigv4(monkeypatch):
+    monkeypatch.setattr(settings, "R2_ENDPOINT", "https://example.r2.cloudflarestorage.com")
+    monkeypatch.setattr(settings, "R2_ACCESS_KEY_ID", "r2-key-id")
+    monkeypatch.setattr(settings, "R2_SECRET_ACCESS_KEY", "r2-secret-value")
+    monkeypatch.setattr(settings, "R2_BUCKET", "r2-bucket")
+
+    backend = R2StorageBackend()
+    assert backend._client_kwargs["region_name"] == "auto"
+    assert backend._client_kwargs["config"].signature_version == "s3v4"
+    url = backend.presigned_url("docs/oldmansea.pdf")
+
+    assert url is not None
+    assert "X-Amz-Algorithm=AWS4-HMAC-SHA256" in url
+    assert "AWSAccessKeyId=" not in url
+
+
+def test_minio_presign_stays_sigv4_without_r2_region(monkeypatch):
+    monkeypatch.setattr(settings, "MINIO_ENDPOINT", "http://minio:9000")
+    monkeypatch.setattr(settings, "MINIO_ACCESS_KEY", "access")
+    monkeypatch.setattr(settings, "MINIO_SECRET_KEY", "secret")
+    monkeypatch.setattr(settings, "MINIO_BUCKET", "mybucket")
+    monkeypatch.setattr(settings, "MINIO_USE_SSL", False)
+
+    backend = MinIOStorageBackend()
+    assert "region_name" not in backend._client_kwargs
+    assert backend._client_kwargs["config"].signature_version == "s3v4"
+
+
 def test_r2_presigned_url_returns_string(monkeypatch):
     _, mock_aio_session, mock_sync_session = _s3_client_mocks()
     monkeypatch.setattr(settings, "R2_ENDPOINT", "https://account.r2.cloudflarestorage.com")
@@ -241,3 +269,8 @@ def test_r2_presigned_url_returns_string(monkeypatch):
             url = backend.presigned_url("r2-key")
 
     assert url == "https://example.com/presigned"
+    mock_sync_session.client.return_value.generate_presigned_url.assert_called_once()
+    assert (
+        mock_sync_session.client.return_value.generate_presigned_url.call_args.args[0]
+        == "get_object"
+    )

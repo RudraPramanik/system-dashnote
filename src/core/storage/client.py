@@ -3,9 +3,12 @@ from typing import Protocol
 
 import aioboto3
 import boto3
+from botocore.config import Config
 from fastapi import HTTPException, status
 
 from config import settings
+
+_SIGV4 = Config(signature_version="s3v4")
 
 
 class StorageBackend(Protocol):
@@ -54,15 +57,19 @@ class _S3CompatibleStorageBackend:
         secret_key: str,
         bucket: str,
         use_ssl: bool = True,
+        region_name: str | None = None,
     ) -> None:
         self.bucket = bucket
-        self._client_kwargs = {
+        self._client_kwargs: dict[str, object] = {
             "service_name": "s3",
             "endpoint_url": endpoint_url,
             "aws_access_key_id": access_key,
             "aws_secret_access_key": secret_key,
             "use_ssl": use_ssl,
+            "config": _SIGV4,
         }
+        if region_name:
+            self._client_kwargs["region_name"] = region_name
         self._aio_session = aioboto3.Session()
         self._sync_session = boto3.session.Session()
 
@@ -119,6 +126,7 @@ class R2StorageBackend(_S3CompatibleStorageBackend):
             secret_key=settings.R2_SECRET_ACCESS_KEY,
             bucket=settings.R2_BUCKET,
             use_ssl=True,
+            region_name="auto",
         )
 
 

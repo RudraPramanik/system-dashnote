@@ -22,9 +22,9 @@ Status glyphs: `✅` done · `⬜` todo · `🚧` in progress · `⛔` blocked (
 
 ## Current level (one-line status)
 
-**Phase 2–3 ✅.** A7 live at `https://api.aisystem.world`; CD green via `workflow_dispatch` ([run 36405607524](https://github.com/RudraPramanik/system-dashnote/actions/runs/36405607524), 2026-09-28). **Next:** apex FE host (not this VPS), then Bedrock. See [`deployment/edge-aisystem.md`](deployment/edge-aisystem.md).
+**Apex FE + API CD ✅.** API CD green ([run 50283606345](https://github.com/RudraPramanik/system-dashnote/actions/runs/50283606345), 2026-12-18, image `dispatch-50283606345`). FE live at `https://www.aisystem.world` (apex `https://aisystem.world` → 308 → www; Vercel project `dashnotes`, Production Branch `production`). **Next:** Bedrock (Phase 4) when ready. See [`deployment/edge-aisystem.md`](deployment/edge-aisystem.md).
 
-_Last reviewed: 2026-09-28_
+_Last reviewed: 2026-12-18_
 
 ---
 
@@ -118,7 +118,7 @@ Laws: [deploy-low.md](documentation/deploy-low.md) · Compose: [`docker-compose.
 **Do next:**
 
 1. Prefer tagging releases (`v*`) once you trust dispatch; keep **no auto-deploy on every merge**.
-2. Apex FE hosting (CORS already ready) — then Bedrock.
+2. Joint release: API CD first → then FE (Vercel `production` branch / CLI). Apex FE hosting ✅ 2026-12-18.
 
 **Skills this phase teaches:** GHCR, deploy secrets vs app `.env`, SSH CD, migrate-before-roll, smoke as CD hard gate, rollback by image tag.
 
@@ -139,7 +139,7 @@ Laws: [deploy-low.md](documentation/deploy-low.md) · Compose: [`docker-compose.
 | HTTPS `smoke_prod.py` exit 0 | ✅ | HARD GATE PASS 2026-09-28 |
 | Sync A7 in [goal.md](documentation/blueprint/goal.md) | ✅ | Flipped with HTTPS smoke |
 
-**Do next:** Apex FE hosting is the follow-on (not this VPS). Bedrock stays deferred until FE path is honest.
+**Do next:** Apex FE ✅ (`https://www.aisystem.world`). Bedrock (Phase 4) when unlocked.
 
 **Skills this phase teaches:** DNS, TLS termination, CORS for real origins, “production-live” vs first-boot claims.
 

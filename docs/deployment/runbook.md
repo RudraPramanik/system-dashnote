@@ -268,6 +268,12 @@ LangGraph HITL note mutations need a live checkpointer (psycopg3 against the sam
    Soft section should report `checkpointer ready` and ideally `approval_required` for the agent create-note step.
 5. Ship path: green PR CI (`.github/workflows/ci.yml`) → tag `v*` or Actions `workflow_dispatch` on `deploy.yml` → hard smoke PASS → soft AI verify above. Frontend (DashNotes) deploys separately on Vercel when client changes land.
 
+### Joint release (API then FE)
+
+1. **Backend first:** merge/push intended commit to `production` → Actions **deploy** `workflow_dispatch` (or tag `v*`) → wait for migrate/roll/smoke PASS. Record image tag (e.g. `dispatch-<run_id>`) for rollback.
+2. **Frontend second:** push `dashnotes` `production` (Vercel Production Branch auto-deploy) **or** `vercel deploy --prod --scope rudrapramaniks-projects`. Confirm `https://www.aisystem.world` (apex 308 → www) and browser calls hit `https://api.aisystem.world`.
+3. **Rollback:** re-dispatch prior BE image tag via `workflow_dispatch` `image_tag=…`; Vercel → prior production deployment. Do **not** change `api` DNS for FE rollback.
+
 Broader local E2E (optional): `python scripts/e2e_docker_smoke.py`.
 
 ## 8. CD workflow (7P.8)
